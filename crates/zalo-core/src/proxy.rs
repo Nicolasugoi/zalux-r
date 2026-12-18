@@ -889,6 +889,20 @@ mod tests {
     }
 
     #[test]
+    fn schemeless_windows_registry_proxy_value_is_treated_as_http() {
+        // Giá trị ProxyServer trên Windows thường chỉ là `host:port`, không có scheme.
+        let matcher = Matcher::builder()
+            .all("127.0.0.1:8080".to_string())
+            .build();
+        let cfg = config_from_matcher(&matcher).unwrap().unwrap();
+        assert_eq!(
+            (cfg.scheme, cfg.host.as_str(), cfg.port),
+            (Scheme::Http, "127.0.0.1", 8080)
+        );
+        assert_eq!(cfg.url(), "http://127.0.0.1:8080");
+    }
+
+    #[test]
     fn parses_gnome_manual_proxy_and_ignores() {
         let sample = "\
 org.gnome.system.proxy mode 'manual'
