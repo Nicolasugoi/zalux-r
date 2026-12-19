@@ -17,7 +17,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Entity, FontWeight, SharedString, div};
 use gpui_component::tooltip::Tooltip;
-use ring::constant_time::verify_slices_are_equal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1479,6 +1478,17 @@ fn json_bytes(v: &Value) -> Vec<u8> {
     serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec())
 }
 
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn auth_bearer_matches(headers: &HashMap<String, String>, expected_token: &str) -> bool {
     let Some(auth) = headers.get("authorization") else {
         return false;
@@ -1490,7 +1500,7 @@ fn auth_bearer_matches(headers: &HashMap<String, String>, expected_token: &str) 
     else {
         return false;
     };
-    verify_slices_are_equal(given.as_bytes(), expected_token.as_bytes()).is_ok()
+    ct_eq(given.as_bytes(), expected_token.as_bytes())
 }
 
 fn parse_query_params(query: &str) -> HashMap<String, String> {
@@ -1651,9 +1661,11 @@ async fn dispatch_authenticated_route(
 
             match saved {
                 Ok(Ok(cfg_out)) => (200, "OK", serde_json::to_vec(&cfg_out).unwrap_or_else(|_| b"{}".to_vec())),
-                Ok(Err(e)) | Err(e) => {
-                    let msg = e.to_string();
+                Ok(Err(msg)) => {
                     (500, "Internal Server Error", json_bytes(&json!({ "ok": false, "error": msg })))
+                }
+                Err(e) => {
+                    (500, "Internal Server Error", json_bytes(&json!({ "ok": false, "error": e.to_string() })))
                 }
             }
         }
