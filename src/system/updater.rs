@@ -59,7 +59,8 @@ pub enum InstallKind {
 
 impl InstallKind {
     pub fn can_self_replace(&self) -> bool {
-        !matches!(self, Self::SystemPackage)
+        // Notify-only on LuxPilot branch so upstream releases never overwrite local bridge binary.
+        false
     }
 }
 

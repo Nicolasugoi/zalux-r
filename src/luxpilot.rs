@@ -1,0 +1,1896 @@
+//! LuxPilot — AI message-aggregation & reply-assist copilot for Zalux (`zalux-r`).
+//!
+//! Design invariants:
+//! - 100% Pure Rust, zero blocking on the GPUI UI thread (all HTTP/SQLite/file work runs on Tokio).
+//! - Loopback-only (`127.0.0.1` / `::1` / `localhost`) for both outbound Real_estate calls and the
+//!   optional bearer-authenticated localhost bridge server (`127.0.0.1:8766`).
+//! - Zero plaintext message spools or tokens on disk: bearer secret lives in OS Keyring
+//!   (`luxpilot_bearer_v1`), and missed-message backfill queries Zalux's encrypted SQLCipher DB.
+//! - Anti-abuse: `ingest_room` is strictly passive read-only; `customer_chat` never auto-sends.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use gpui::prelude::*;
+use gpui::{AnyElement, App, Entity, FontWeight, SharedString, div};
+use gpui_component::tooltip::Tooltip;
+use ring::constant_time::verify_slices_are_equal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
+
+use crate::api::{self, Message, Thread};
+use crate::app::{AppEvent, AppStore, chat_actions, copy_to_clipboard, spawn_bg};
+use crate::i18n::{Lang, t};
+use crate::ui::icons::{IconKind, icon};
+use crate::ui::theme::{Palette, hexa};
+use crate::ui::zoom::px;
+
+pub const CONFIG_FILENAME: &str = "luxpilot.json";
+pub const THREADS_CATALOG_FILENAME: &str = "luxpilot.threads.json";
+pub const USER_AGENT: &str = "LuxPilot/0.1";
+const BRIDGE_CHANNEL_CAP: usize = 256;
+const DEDUP_CAP: usize = 512;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
+const MAX_SEND_TEXT_CHARS: usize = 4000;
+const SEND_MIN_INTERVAL: Duration = Duration::from_millis(1500);
+const SEND_MAX_PER_MIN: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteMode {
+    IngestRoom,
+    CustomerChat,
+    #[default]
+    Ignore,
+}
+
+impl RouteMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IngestRoom => "ingest_room",
+            Self::CustomerChat => "customer_chat",
+            Self::Ignore => "ignore",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultOneOnOneMode {
+    #[default]
+    Ignore,
+    CustomerChat,
+}
+
+impl DefaultOneOnOneMode {
+    fn to_route_mode(self) -> RouteMode {
+        match self {
+            Self::Ignore => RouteMode::Ignore,
+            Self::CustomerChat => RouteMode::CustomerChat,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GroupRoute {
+    pub group_id: String,
+    pub group_name: String,
+    pub owner_label: String,
+    pub source_tag: String,
+    pub mode: RouteMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LuxPilotConfig {
+    pub enabled: bool,
+    pub real_estate_base_url: String,
+    pub bind_addr: String,
+    pub default_1on1_mode: DefaultOneOnOneMode,
+    pub ingest_include_self: bool,
+    pub ingest_max_age_secs: u64,
+    pub suggest_max_age_secs: u64,
+    pub routes: Vec<GroupRoute>,
+}
+
+impl Default for LuxPilotConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            real_estate_base_url: "http://127.0.0.1:8765".to_string(),
+            bind_addr: "127.0.0.1:8766".to_string(),
+            default_1on1_mode: DefaultOneOnOneMode::Ignore,
+            ingest_include_self: false,
+            ingest_max_age_secs: 86_400,
+            suggest_max_age_secs: 300,
+            routes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MediaRef {
+    pub kind: String,
+    pub url: String,
+    pub thumb_url: String,
+    pub title: String,
+    pub size_bytes: i64,
+    pub local_path: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ZaloMessageEnvelope {
+    pub schema_version: u32,
+    pub channel: String,
+    pub group_id: String,
+    pub group_name: String,
+    pub is_group: bool,
+    pub routed_mode: RouteMode,
+    pub owner_label: String,
+    pub source_tag: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub is_mine: bool,
+    pub message_id: String,
+    pub cli_message_id: String,
+    pub msg_type: String,
+    pub text: String,
+    pub media_urls: Vec<String>,
+    pub media_refs: Vec<MediaRef>,
+    pub quote: Option<Value>,
+    pub timestamp_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MatchedPropertySummary {
+    pub uuid: String,
+    pub code: Option<String>,
+    pub title: String,
+    pub district: String,
+    pub price_text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChatSuggestion {
+    pub thread_id: String,
+    pub inquiry_id: String,
+    pub intent: String,
+    pub confidence: f32,
+    pub routing_action: String,
+    pub suggested_reply: String,
+    pub privacy_passed: bool,
+    pub matched_property: Option<MatchedPropertySummary>,
+    pub received_ts_ms: i64,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadCatalogItem {
+    pub group_id: String,
+    pub group_name: String,
+    pub is_group: bool,
+    pub routed_mode: RouteMode,
+    pub owner_label: String,
+    pub source_tag: String,
+    pub last_ts: i64,
+}
+
+#[derive(Debug, Default)]
+struct ConfigCache {
+    cfg: LuxPilotConfig,
+    mtime: Option<SystemTime>,
+}
+
+#[derive(Debug, Default)]
+struct DedupRing {
+    order: VecDeque<String>,
+    seen: HashSet<String>,
+}
+
+impl DedupRing {
+    fn insert_if_new(&mut self, key: String) -> bool {
+        if key.is_empty() || self.seen.contains(&key) {
+            return false;
+        }
+        if self.order.len() >= DEDUP_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.seen.remove(&old);
+            }
+        }
+        self.seen.insert(key.clone());
+        self.order.push_back(key);
+        true
+    }
+}
+
+#[derive(Debug, Default)]
+struct SendRateLimiter {
+    last_send: Option<Instant>,
+    recent: VecDeque<Instant>,
+}
+
+impl SendRateLimiter {
+    fn check_and_record(&mut self, now: Instant) -> Result<(), u64> {
+        if let Some(prev) = self.last_send {
+            let elapsed = now.saturating_duration_since(prev);
+            if elapsed < SEND_MIN_INTERVAL {
+                let wait_ms = SEND_MIN_INTERVAL.saturating_sub(elapsed).as_millis() as u64;
+                return Err(wait_ms.max(100));
+            }
+        }
+        let window = Duration::from_secs(60);
+        while self
+            .recent
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+        {
+            self.recent.pop_front();
+        }
+        if self.recent.len() >= SEND_MAX_PER_MIN {
+            let oldest = *self.recent.front().unwrap_or(&now);
+            let wait_ms = window
+                .saturating_sub(now.saturating_duration_since(oldest))
+                .as_millis() as u64;
+            return Err(wait_ms.max(500));
+        }
+        self.last_send = Some(now);
+        self.recent.push_back(now);
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct ResolvedRoute {
+    mode: RouteMode,
+    owner_label: String,
+    source_tag: String,
+    group_name: String,
+}
+
+#[derive(Clone)]
+struct RuntimeState {
+    cfg: Arc<RwLock<ConfigCache>>,
+    ui_tx: zalo_app::EventTx,
+    http: reqwest::Client,
+    rate_limiter: Arc<Mutex<SendRateLimiter>>,
+}
+
+static RUNTIME: OnceLock<RuntimeState> = OnceLock::new();
+static WORKER_STARTED: OnceLock<()> = OnceLock::new();
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn config_path() -> PathBuf {
+    api::data_dir().join(CONFIG_FILENAME)
+}
+
+fn threads_catalog_path() -> PathBuf {
+    api::data_dir().join(THREADS_CATALOG_FILENAME)
+}
+
+fn shared_cfg() -> &'static Arc<RwLock<ConfigCache>> {
+    static FALLBACK_CFG: OnceLock<Arc<RwLock<ConfigCache>>> = OnceLock::new();
+    if let Some(rt) = RUNTIME.get() {
+        &rt.cfg
+    } else {
+        FALLBACK_CFG.get_or_init(|| Arc::new(RwLock::new(ConfigCache::default())))
+    }
+}
+
+fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Validates that an outbound Real_estate URL strictly targets a loopback host (`127.0.0.1`, `::1`, `localhost`).
+pub fn validate_loopback_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("http://")
+        .ok_or_else(|| "real_estate_base_url must use http:// on loopback".to_string())?;
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let end = after_open
+            .find(']')
+            .ok_or_else(|| "invalid IPv6 bracket in real_estate_base_url".to_string())?;
+        &after_open[..end]
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(trimmed.to_string());
+    }
+    let ip: IpAddr = host
+        .parse()
+        .map_err(|_| format!("non-loopback host rejected: {host}"))?;
+    if !ip.is_loopback() {
+        return Err(format!("non-loopback IP rejected: {host}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates that an inbound server bind address is strictly loopback (`127.0.0.1:<port>` or `[::1]:<port>`).
+pub fn validate_loopback_bind(raw: &str) -> Result<SocketAddr, String> {
+    let addr: SocketAddr = raw
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid bind_addr '{raw}': {e}"))?;
+    if !addr.ip().is_loopback() {
+        return Err(format!("non-loopback bind_addr rejected: {}", addr.ip()));
+    }
+    Ok(addr)
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let lower = origin.trim().to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        after_open
+            .find(']')
+            .map(|idx| &after_open[..idx])
+            .unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host == "localhost"
+        || host
+            .parse::<IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+fn resolve_route(
+    cfg: &LuxPilotConfig,
+    thread_id: &str,
+    thread_name: &str,
+    is_group: bool,
+) -> ResolvedRoute {
+    let tid = thread_id.trim();
+    let tname_trim = thread_name.trim();
+    let matched = cfg
+        .routes
+        .iter()
+        .find(|r| !r.group_id.trim().is_empty() && r.group_id.trim() == tid)
+        .or_else(|| {
+            if tname_trim.is_empty() {
+                None
+            } else {
+                cfg.routes.iter().find(|r| {
+                    r.group_id.trim().is_empty()
+                        && !r.group_name.trim().is_empty()
+                        && r.group_name.trim().eq_ignore_ascii_case(tname_trim)
+                })
+            }
+        });
+
+    if let Some(route) = matched {
+        let gname = if !tname_trim.is_empty() {
+            tname_trim.to_string()
+        } else {
+            route.group_name.clone()
+        };
+        return ResolvedRoute {
+            mode: route.mode,
+            owner_label: route.owner_label.clone(),
+            source_tag: route.source_tag.clone(),
+            group_name: gname,
+        };
+    }
+
+    let fallback_mode = if !is_group {
+        cfg.default_1on1_mode.to_route_mode()
+    } else {
+        RouteMode::Ignore
+    };
+    ResolvedRoute {
+        mode: fallback_mode,
+        owner_label: String::new(),
+        source_tag: if fallback_mode == RouteMode::CustomerChat {
+            "zalo_direct_inquiry".to_string()
+        } else {
+            String::new()
+        },
+        group_name: tname_trim.to_string(),
+    }
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<Option<SystemTime>, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let body = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(std::fs::metadata(path).and_then(|m| m.modified()).ok())
+}
+
+fn load_or_init_config_at(path: &Path) -> LuxPilotConfig {
+    if !path.exists() {
+        let def = LuxPilotConfig::default();
+        let _ = write_json_atomic(path, &def);
+        return def;
+    }
+    match std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<LuxPilotConfig>(&s).ok())
+    {
+        Some(cfg) => cfg,
+        None => LuxPilotConfig::default(),
+    }
+}
+
+fn refresh_config_if_changed(path: &Path, cache: &Arc<RwLock<ConfigCache>>) {
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let needs_reload = {
+        let Ok(g) = cache.read() else {
+            return;
+        };
+        g.mtime.is_none() || mtime != g.mtime
+    };
+    if !needs_reload {
+        return;
+    }
+    let cfg = load_or_init_config_at(path);
+    let refreshed_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    if let Ok(mut g) = cache.write() {
+        g.cfg = cfg;
+        g.mtime = refreshed_mtime;
+    }
+}
+
+fn current_config() -> LuxPilotConfig {
+    shared_cfg()
+        .read()
+        .map(|g| g.cfg.clone())
+        .unwrap_or_default()
+}
+
+/// Hooks `take_events()` in `src/api.rs` with zero impact on GPUI delivery latency.
+pub fn tap_events(
+    mut raw_rx: mpsc::UnboundedReceiver<(String, Value)>,
+    ui_tx: zalo_app::EventTx,
+) -> mpsc::UnboundedReceiver<(String, Value)> {
+    let (ui_out_tx, ui_out_rx) = mpsc::unbounded_channel();
+    let (bridge_tx, bridge_rx) = mpsc::channel::<Value>(BRIDGE_CHANNEL_CAP);
+
+    ensure_worker_started(bridge_rx, ui_tx);
+
+    drop(spawn_bg(async move {
+        while let Some((ev, payload)) = raw_rx.recv().await {
+            if ev == "chat-event"
+                && payload.get("type").and_then(|v| v.as_str()) == Some("message")
+            {
+                let _ = bridge_tx.try_send(payload.clone());
+            }
+            if ui_out_tx.send((ev, payload)).is_err() {
+                break;
+            }
+        }
+    }));
+
+    ui_out_rx
+}
+
+fn ensure_worker_started(bridge_rx: mpsc::Receiver<Value>, ui_tx: zalo_app::EventTx) {
+    let rt = RUNTIME.get_or_init(|| RuntimeState {
+        cfg: Arc::new(RwLock::new(ConfigCache::default())),
+        ui_tx: ui_tx.clone(),
+        http: build_http_client(),
+        rate_limiter: Arc::new(Mutex::new(SendRateLimiter::default())),
+    });
+    if WORKER_STARTED.set(()).is_ok() {
+        let rt_clone = rt.clone();
+        drop(spawn_bg(async move {
+            run_worker(rt_clone, bridge_rx).await;
+        }));
+    }
+}
+
+struct ServerHandle {
+    bind_addr: String,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+async fn sync_server_lifecycle(rt: &RuntimeState, cfg: &LuxPilotConfig, slot: &mut Option<ServerHandle>) {
+    if !cfg.enabled {
+        if let Some(h) = slot.take() {
+            let _ = h.shutdown_tx.send(true);
+        }
+        return;
+    }
+
+    let Ok(addr) = validate_loopback_bind(&cfg.bind_addr) else {
+        tracing::warn!("[luxpilot] invalid loopback bind_addr: {}", cfg.bind_addr);
+        if let Some(h) = slot.take() {
+            let _ = h.shutdown_tx.send(true);
+        }
+        return;
+    };
+
+    let desired = addr.to_string();
+    if let Some(existing) = slot.as_ref() {
+        if existing.bind_addr == desired {
+            return;
+        }
+    }
+
+    if let Some(prev) = slot.take() {
+        let _ = prev.shutdown_tx.send(true);
+    }
+
+    let token = match tokio::task::spawn_blocking(zalo_app::vault::load_or_create_luxpilot_token).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => {
+            tracing::warn!("[luxpilot] could not load keyring token, local server disabled: {e}");
+            return;
+        }
+        Err(e) => {
+            tracing::warn!("[luxpilot] token task join failed: {e}");
+            return;
+        }
+    };
+
+    let Ok(listener) = TcpListener::bind(addr).await else {
+        tracing::warn!("[luxpilot] failed to bind localhost server on {addr}");
+        return;
+    };
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let rt_srv = rt.clone();
+    drop(spawn_bg(async move {
+        tracing::info!("[luxpilot] local bridge server listening on http://{addr}");
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    let rt_conn = rt_srv.clone();
+                    let tok_conn = token.clone();
+                    drop(spawn_bg(async move {
+                        handle_http_conn(stream, rt_conn, tok_conn).await;
+                    }));
+                }
+            }
+        }
+    }));
+
+    *slot = Some(ServerHandle {
+        bind_addr: desired,
+        shutdown_tx,
+    });
+}
+
+async fn run_worker(rt: RuntimeState, mut bridge_rx: mpsc::Receiver<Value>) {
+    let cfg_path = config_path();
+    let cfg_cache = rt.cfg.clone();
+    let path_init = cfg_path.clone();
+    let _ = tokio::task::spawn_blocking(move || refresh_config_if_changed(&path_init, &cfg_cache)).await;
+
+    let mut server_handle: Option<ServerHandle> = None;
+    let initial_cfg = current_config();
+    sync_server_lifecycle(&rt, &initial_cfg, &mut server_handle).await;
+
+    let mut dedup = DedupRing::default();
+    let mut tick = tokio::time::interval(Duration::from_secs(3));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                let p = cfg_path.clone();
+                let c = rt.cfg.clone();
+                let _ = tokio::task::spawn_blocking(move || refresh_config_if_changed(&p, &c)).await;
+                let latest = current_config();
+                sync_server_lifecycle(&rt, &latest, &mut server_handle).await;
+            }
+            maybe_payload = bridge_rx.recv() => {
+                let Some(payload) = maybe_payload else {
+                    break;
+                };
+                let cfg = current_config();
+                if !cfg.enabled {
+                    continue;
+                }
+                handle_live_message(&rt, &cfg, &mut dedup, payload);
+            }
+        }
+    }
+}
+
+fn handle_live_message(
+    rt: &RuntimeState,
+    cfg: &LuxPilotConfig,
+    dedup: &mut DedupRing,
+    payload: Value,
+) {
+    let tid = payload
+        .get("thread_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if tid.is_empty() {
+        return;
+    }
+
+    let msg = api::message_from_event(&payload);
+    let msg_id = if !msg.id.trim().is_empty() {
+        msg.id.trim().to_string()
+    } else if !msg.cli_id.trim().is_empty() {
+        format!("cli:{}", msg.cli_id.trim())
+    } else {
+        format!("ts:{}:{}", msg.ts, msg.sender_uid)
+    };
+    if !dedup.insert_if_new(format!("{tid}:{msg_id}")) {
+        return;
+    }
+
+    let payload_is_group = payload.get("is_group").and_then(|v| v.as_bool());
+    let rt_bg = rt.clone();
+    let cfg_bg = cfg.clone();
+
+    drop(spawn_bg(async move {
+        let tid_db = tid.clone();
+        let (is_group, thread_name) = tokio::task::spawn_blocking(move || {
+            let grp = payload_is_group.unwrap_or_else(|| api::luxpilot_is_group(&tid_db));
+            let name = api::thread_name_from_db(&tid_db).unwrap_or_default();
+            (grp, name)
+        })
+        .await
+        .unwrap_or((payload_is_group.unwrap_or(false), String::new()));
+
+        let route = resolve_route(&cfg_bg, &tid, &thread_name, is_group);
+        match route.mode {
+            RouteMode::Ignore => {}
+            RouteMode::IngestRoom => {
+                if msg.mine && !cfg_bg.ingest_include_self {
+                    return;
+                }
+                if !is_within_age(msg.ts, cfg_bg.ingest_max_age_secs) {
+                    return;
+                }
+                let Ok(base) = validate_loopback_base_url(&cfg_bg.real_estate_base_url) else {
+                    return;
+                };
+                let envelope = message_to_envelope(&tid, is_group, &route, &msg);
+                let url = format!("{base}/api/integrations/zalo/message");
+                let _ = post_json::<ZaloMessageEnvelope, Value>(&rt_bg.http, &url, &envelope, 5).await;
+            }
+            RouteMode::CustomerChat => {
+                if msg.mine || !is_within_age(msg.ts, cfg_bg.suggest_max_age_secs) {
+                    return;
+                }
+                let trimmed_text = msg.text.trim();
+                if trimmed_text.is_empty() {
+                    return;
+                }
+                let _ = fetch_and_emit_suggestion(
+                    &rt_bg.http,
+                    &rt_bg.ui_tx,
+                    &cfg_bg,
+                    &tid,
+                    &msg.sender_uid,
+                    &msg.sender,
+                    trimmed_text,
+                )
+                .await;
+            }
+        }
+    }));
+}
+
+fn is_within_age(ts_ms: i64, max_age_secs: u64) -> bool {
+    if max_age_secs == 0 || ts_ms <= 0 {
+        return true;
+    }
+    let now = now_epoch_ms();
+    if now <= ts_ms {
+        return true;
+    }
+    ((now - ts_ms) as u64) <= max_age_secs.saturating_mul(1000)
+}
+
+fn message_to_envelope(
+    tid: &str,
+    is_group: bool,
+    route: &ResolvedRoute,
+    msg: &Message,
+) -> ZaloMessageEnvelope {
+    let mut media_urls = Vec::new();
+    let mut media_refs = Vec::new();
+    if let Some(att) = &msg.attachment {
+        let primary = if !att.href.trim().is_empty() {
+            att.href.trim().to_string()
+        } else if !att.url.trim().is_empty() {
+            att.url.trim().to_string()
+        } else {
+            String::new()
+        };
+        if !primary.is_empty() {
+            media_urls.push(primary.clone());
+        }
+        if !primary.is_empty() || !att.thumb.trim().is_empty() {
+            media_refs.push(MediaRef {
+                kind: att.kind.clone(),
+                url: primary,
+                thumb_url: att.thumb.clone(),
+                title: att.title.clone(),
+                size_bytes: att.size,
+                local_path: None,
+            });
+        }
+    }
+    let quote = msg.quote.as_ref().map(|q| {
+        json!({
+            "owner": q.owner,
+            "owner_id": q.owner_id,
+            "msg": q.msg,
+            "msg_id": q.msg_id,
+            "ts": q.ts,
+        })
+    });
+    ZaloMessageEnvelope {
+        schema_version: 1,
+        channel: "zalo".to_string(),
+        group_id: tid.to_string(),
+        group_name: route.group_name.clone(),
+        is_group,
+        routed_mode: route.mode,
+        owner_label: route.owner_label.clone(),
+        source_tag: route.source_tag.clone(),
+        sender_id: msg.sender_uid.clone(),
+        sender_name: msg.sender.clone(),
+        is_mine: msg.mine,
+        message_id: msg.id.clone(),
+        cli_message_id: msg.cli_id.clone(),
+        msg_type: msg.kind.clone(),
+        text: msg.text.clone(),
+        media_urls,
+        media_refs,
+        quote,
+        timestamp_ms: msg.ts,
+    }
+}
+
+async fn post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+    client: &reqwest::Client,
+    url: &str,
+    payload: &Req,
+    timeout_secs: u64,
+) -> Result<Resp, String> {
+    let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let resp = client
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .timeout(Duration::from_secs(timeout_secs))
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("HTTP request failed: {e}"))?;
+    let status = resp.status();
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        let preview = String::from_utf8_lossy(&bytes);
+        return Err(format!("HTTP {}: {}", status.as_u16(), preview.chars().take(160).collect::<String>()));
+    }
+    serde_json::from_slice::<Resp>(&bytes).map_err(|e| format!("invalid JSON response: {e}"))
+}
+
+async fn fetch_and_emit_suggestion(
+    http: &reqwest::Client,
+    ui_tx: &zalo_app::EventTx,
+    cfg: &LuxPilotConfig,
+    tid: &str,
+    sender_id: &str,
+    sender_name: &str,
+    message_text: &str,
+) -> Result<(), String> {
+    let base = validate_loopback_base_url(&cfg.real_estate_base_url)?;
+    let tid_hist = tid.to_string();
+    let history = tokio::task::spawn_blocking(move || {
+        api::luxpilot_history_local(&tid_hist, None, None, 8).unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+
+    let conv_lines: Vec<String> = history
+        .iter()
+        .rev()
+        .filter(|m| !m.text.trim().is_empty())
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|m| {
+            let role = if m.mine { "Môi giới" } else { "Khách" };
+            format!("{role}: {}", m.text.trim())
+        })
+        .collect();
+
+    let lang_code = if matches!(crate::system::window_state::settings().lang.as_str(), "en" | "EN") {
+        "en"
+    } else {
+        "vi"
+    };
+
+    let req_body = json!({
+        "channel": "zalo",
+        "sender_id": if sender_id.trim().is_empty() { tid } else { sender_id },
+        "sender_name": if sender_name.trim().is_empty() { Value::Null } else { Value::String(sender_name.to_string()) },
+        "message_text": message_text,
+        "conversation_history": conv_lines,
+        "language": lang_code,
+    });
+
+    let url = format!("{base}/api/inquiries/suggest");
+    let suggestion = match post_json::<Value, Value>(http, &url, &req_body, 12).await {
+        Ok(v) => {
+            let matched = v.get("matched_property").and_then(|p| {
+                if p.is_null() {
+                    return None;
+                }
+                Some(MatchedPropertySummary {
+                    uuid: p.get("uuid").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    code: p.get("code").and_then(|x| x.as_str()).map(str::to_string),
+                    title: p.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    district: p.get("district").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    price_text: p.get("price_text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                })
+            });
+            ChatSuggestion {
+                thread_id: tid.to_string(),
+                inquiry_id: v.get("inquiry_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                intent: v.get("intent").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                confidence: v.get("confidence").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                routing_action: v.get("routing_action").and_then(|x| x.as_str()).unwrap_or("suggest_only").to_string(),
+                suggested_reply: v.get("suggested_reply").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                privacy_passed: v.get("privacy_passed").and_then(|x| x.as_bool()).unwrap_or(false),
+                matched_property: matched,
+                received_ts_ms: now_epoch_ms(),
+                error: None,
+            }
+        }
+        Err(err) => ChatSuggestion {
+            thread_id: tid.to_string(),
+            received_ts_ms: now_epoch_ms(),
+            error: Some(err),
+            ..Default::default()
+        },
+    };
+
+    let _ = ui_tx.send((
+        "luxpilot-suggest".to_string(),
+        serde_json::to_value(&suggestion).unwrap_or(Value::Null),
+    ));
+    Ok(())
+}
+
+/// Refreshes the read-only `luxpilot.threads.json` catalog on Tokio whenever `luxpilot.json` exists.
+pub fn sync_threads_catalog(threads: &[Thread]) {
+    let cfg = current_config();
+    let path = threads_catalog_path();
+    let items: Vec<ThreadCatalogItem> = threads
+        .iter()
+        .filter(|th| !th.id.trim().is_empty() && !th.cloud)
+        .map(|th| {
+            let route = resolve_route(&cfg, &th.id, &th.name, th.group);
+            ThreadCatalogItem {
+                group_id: th.id.clone(),
+                group_name: th.name.clone(),
+                is_group: th.group,
+                routed_mode: route.mode,
+                owner_label: route.owner_label,
+                source_tag: route.source_tag,
+                last_ts: th.last_ts,
+            }
+        })
+        .collect();
+    drop(spawn_bg(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            if config_path().exists() {
+                let _ = write_json_atomic(&path, &items);
+            }
+        })
+        .await;
+    }));
+}
+
+/// Fires `POST /api/inquiries/feedback` in background after a broker edits & sends a suggested reply.
+pub fn spawn_feedback(inquiry_id: String, ai_suggested: String, user_final: String) {
+    if inquiry_id.trim().is_empty() || user_final.trim().is_empty() {
+        return;
+    }
+    let cfg = current_config();
+    if !cfg.enabled {
+        return;
+    }
+    let Ok(base) = validate_loopback_base_url(&cfg.real_estate_base_url) else {
+        return;
+    };
+    let client = RUNTIME
+        .get()
+        .map(|r| r.http.clone())
+        .unwrap_or_else(build_http_client);
+    let url = format!("{base}/api/inquiries/feedback");
+    let body = json!({
+        "inquiry_id": inquiry_id,
+        "ai_suggested": ai_suggested,
+        "user_final": user_final,
+    });
+    drop(spawn_bg(async move {
+        let _ = post_json::<Value, Value>(&client, &url, &body, 8).await;
+    }));
+}
+
+/// Returns `true` when LuxPilot is enabled and the active thread resolves to `customer_chat`.
+pub fn is_customer_chat_active(store: &Entity<AppStore>, cx: &App) -> bool {
+    let cfg = current_config();
+    if !cfg.enabled {
+        return false;
+    }
+    let s = store.read(cx);
+    let Some(th) = s.active_thread() else {
+        return false;
+    };
+    if th.cloud || th.oa {
+        return false;
+    }
+    resolve_route(&cfg, &th.id, &th.name, th.group).mode == RouteMode::CustomerChat
+}
+
+/// Triggers an on-demand `POST /api/inquiries/suggest` for the active `customer_chat` thread.
+pub fn request_manual_suggest(store: Entity<AppStore>, cx: &mut App) {
+    let cfg = current_config();
+    if !cfg.enabled {
+        return;
+    }
+    let (tid, sender_name, last_msg, sess_gen) = {
+        let s = store.read(cx);
+        let Some(th) = s.active_thread() else {
+            return;
+        };
+        let last_customer = s
+            .messages
+            .iter()
+            .rev()
+            .find(|m| !m.mine && !m.text.trim().is_empty())
+            .or_else(|| s.messages.iter().rev().find(|m| !m.text.trim().is_empty()))
+            .map(|m| (m.sender_uid.clone(), m.sender.clone(), m.text.clone()));
+        let Some((suid, sname, msg_text)) = last_customer else {
+            return;
+        };
+        (
+            th.id.clone(),
+            if sname.trim().is_empty() { th.name.clone() } else { sname },
+            (suid, msg_text),
+            s.session_gen,
+        )
+    };
+
+    store.update(cx, |s, cx| {
+        s.luxpilot_busy_tid = Some(tid.clone());
+        cx.notify();
+    });
+
+    let http = RUNTIME
+        .get()
+        .map(|r| r.http.clone())
+        .unwrap_or_else(build_http_client);
+    let ui_tx = api::events_tx();
+    let store_done = store.clone();
+    let tid_done = tid.clone();
+    drop(spawn_bg(async move {
+        let _ = fetch_and_emit_suggestion(
+            &http,
+            &ui_tx,
+            &cfg,
+            &tid,
+            &last_msg.0,
+            &sender_name,
+            &last_msg.1,
+        )
+        .await;
+    }));
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        cx.background_executor().timer(Duration::from_secs(13)).await;
+        store_done.update(cx, |s, cx| {
+            if s.session_gen == sess_gen && s.luxpilot_busy_tid.as_deref() == Some(tid_done.as_str()) {
+                s.luxpilot_busy_tid = None;
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
+/// Handles `luxpilot-suggest` and `luxpilot-sent` events on the GPUI UI thread.
+pub fn handle_ui_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut App) {
+    match ev {
+        "luxpilot-suggest" => {
+            let Ok(sug) = serde_json::from_value::<ChatSuggestion>(payload) else {
+                return;
+            };
+            if sug.thread_id.is_empty() {
+                return;
+            }
+            store.update(cx, |s, cx| {
+                if !s.logged_in {
+                    return;
+                }
+                if s.luxpilot_busy_tid.as_deref() == Some(sug.thread_id.as_str()) {
+                    s.luxpilot_busy_tid = None;
+                }
+                if let Some(err) = sug.error.as_ref() {
+                    if s.active.as_deref() == Some(sug.thread_id.as_str()) {
+                        let msg = format!(
+                            "{}: {err}",
+                            t(s.lang(), "LuxPilot không kết nối được Real_estate", "LuxPilot could not reach Real_estate")
+                        );
+                        s.show_toast(msg, true, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                if !sug.suggested_reply.trim().is_empty() {
+                    s.luxpilot_suggestions.insert(sug.thread_id.clone(), sug);
+                }
+                cx.notify();
+            });
+        }
+        "luxpilot-sent" => {
+            let tid = payload
+                .get("thread_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if tid.is_empty() {
+                return;
+            }
+            let is_active = store.update(cx, |s, cx| {
+                s.luxpilot_suggestions.remove(&tid);
+                s.luxpilot_feedback.remove(&tid);
+                let active = s.logged_in && s.active.as_deref() == Some(tid.as_str());
+                cx.notify();
+                active
+            });
+            if is_active {
+                chat_actions::reload_chat(store.clone(), tid, cx);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Renders the compact `AI Gợi ý` pill inside `ComposerView::render_action_row`.
+pub fn render_ai_pill(
+    store: Entity<AppStore>,
+    busy: bool,
+    lang: Lang,
+    pal: Palette,
+) -> AnyElement {
+    let label = if busy {
+        t(lang, "Đang gợi ý…", "Suggesting…")
+    } else {
+        t(lang, "AI Gợi ý", "AI Suggest")
+    };
+    div()
+        .id("luxpilot-ai-pill")
+        .h(px(26.0))
+        .px(px(8.0))
+        .ml(px(4.0))
+        .rounded(px(7.0))
+        .bg(pal.accent_soft)
+        .border_1()
+        .border_color(pal.accent_border)
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hexa(pal.accent_rgb, 0.24)))
+        .tooltip(move |window, cx| {
+            Tooltip::new(t(
+                lang,
+                "Hỏi LuxPilot gợi ý câu trả lời từ Real_estate",
+                "Ask LuxPilot for a reply suggestion from Real_estate",
+            ))
+            .build(window, cx)
+        })
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            if !busy {
+                request_manual_suggest(store.clone(), cx);
+            }
+        })
+        .child(icon(IconKind::Sparkles, 13.0, pal.accent_fg))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.accent_fg)
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .into_any_element()
+}
+
+/// Renders the 1-click reply suggestion card above `ComposerView` when available.
+pub fn render_suggestion_bar(
+    store: Entity<AppStore>,
+    sug: &ChatSuggestion,
+    lang: Lang,
+    pal: Palette,
+) -> AnyElement {
+    let tid = sug.thread_id.clone();
+    let reply_text = sug.suggested_reply.clone();
+    let inquiry_id = sug.inquiry_id.clone();
+    let privacy_ok = sug.privacy_passed;
+
+    let prop_chip = sug.matched_property.as_ref().map(|p| {
+        let code = p.code.as_deref().unwrap_or("").trim();
+        let prefix = if code.is_empty() { String::new() } else { format!("#{code} · ") };
+        let price = if p.price_text.trim().is_empty() { String::new() } else { format!(" · {}", p.price_text.trim()) };
+        format!("{prefix}{}{price}", p.title.trim())
+    });
+
+    let st_insert = store.clone();
+    let tid_insert = tid.clone();
+    let text_insert = reply_text.clone();
+    let inq_insert = inquiry_id.clone();
+
+    let st_send = store.clone();
+    let tid_send = tid.clone();
+    let text_send = reply_text.clone();
+    let inq_send = inquiry_id.clone();
+
+    let st_copy = store.clone();
+    let text_copy = reply_text.clone();
+
+    let st_dismiss = store.clone();
+    let tid_dismiss = tid.clone();
+
+    let mut header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .min_w_0()
+                .flex_1()
+                .child(icon(IconKind::Sparkles, 14.0, pal.accent_fg))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.accent_fg)
+                        .child("LuxPilot"),
+                )
+                .when_some(prop_chip, |el, chip| {
+                    el.child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(pal.surface2)
+                            .text_size(px(10.5))
+                            .text_color(pal.text2)
+                            .truncate()
+                            .child(chip),
+                    )
+                })
+                .when(!privacy_ok, |el| {
+                    el.child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(hexa(0xf59e0b, 0.16))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.amber)
+                            .child(t(lang, "Cần kiểm tra nội dung", "Review before sending")),
+                    )
+                }),
+        );
+
+    let mut actions = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+    actions = actions
+        .child(
+            div()
+                .id("luxpilot-btn-insert")
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .bg(pal.accent_soft)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.accent_fg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hexa(pal.accent_rgb, 0.25)))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let next = text_insert.clone();
+                    st_insert.update(cx, |s, cx| {
+                        s.draft = next.clone();
+                        s.sync_active_draft(chat_actions::now_ms());
+                        if !inq_insert.is_empty() {
+                            s.luxpilot_feedback
+                                .insert(tid_insert.clone(), (inq_insert.clone(), next.clone()));
+                        }
+                        s.luxpilot_suggestions.remove(&tid_insert);
+                        cx.emit(AppEvent::ComposerSetDraft(next));
+                        cx.emit(AppEvent::FocusComposer);
+                        cx.notify();
+                    });
+                })
+                .child(t(lang, "Chèn nháp", "Insert")),
+        )
+        .when(privacy_ok, |el| {
+            el.child(
+                div()
+                    .id("luxpilot-btn-send")
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(pal.accent)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.accent_ink)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.accent2))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_send.update(cx, |s, cx| {
+                            if !inq_send.is_empty() {
+                                s.luxpilot_feedback.insert(
+                                    tid_send.clone(),
+                                    (inq_send.clone(), text_send.clone()),
+                                );
+                            }
+                            s.luxpilot_suggestions.remove(&tid_send);
+                            cx.notify();
+                        });
+                        chat_actions::send_text_payload(st_send.clone(), text_send.clone(), None, cx);
+                    })
+                    .child(icon(IconKind::Send, 11.5, pal.accent_ink))
+                    .child(t(lang, "Gửi ngay", "Send")),
+            )
+        })
+        .child(
+            div()
+                .id("luxpilot-btn-copy")
+                .size(px(24.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.surface3))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(t(lang, "Sao chép gợi ý", "Copy suggestion")).build(window, cx)
+                })
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let ok = copy_to_clipboard(&text_copy);
+                    st_copy.update(cx, |s, cx| {
+                        let msg = if ok {
+                            t(s.lang(), "Đã sao chép gợi ý", "Copied suggestion")
+                        } else {
+                            t(s.lang(), "Không sao chép được", "Copy failed")
+                        };
+                        s.show_toast(msg, !ok, cx);
+                    });
+                })
+                .child(icon(IconKind::Copy, 13.0, pal.muted)),
+        )
+        .child(
+            div()
+                .id("luxpilot-btn-dismiss")
+                .size(px(24.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hexa(0xf05d67, 0.14)))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    st_dismiss.update(cx, |s, cx| {
+                        s.luxpilot_suggestions.remove(&tid_dismiss);
+                        cx.notify();
+                    });
+                })
+                .child(icon(IconKind::Close, 13.0, pal.muted)),
+        );
+
+    header = header.child(actions);
+
+    div()
+        .id(SharedString::from(format!("luxpilot-bar-{tid}")))
+        .w_full()
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(10.0))
+        .bg(pal.panel2)
+        .border_1()
+        .border_color(pal.accent_border)
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(header)
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(pal.text)
+                .line_height(px(17.5))
+                .child(reply_text),
+        )
+        .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Localhost HTTP/1.1 Bridge Server (127.0.0.1:8766)
+// ---------------------------------------------------------------------------
+
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    query: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, String> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return Err("headers too large".into());
+        }
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp))
+            .await
+            .map_err(|_| "read timeout".to_string())?
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("eof".into());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let head_str = std::str::from_utf8(&buf[..header_end]).map_err(|_| "invalid utf8 headers")?;
+    let mut lines = head_str.split("\r\n");
+    let req_line = lines.next().ok_or("missing request line")?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().ok_or("missing method")?.to_ascii_uppercase();
+    let raw_target = parts.next().ok_or("missing target")?;
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_target.to_string(), String::new()),
+    };
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_len = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_len > MAX_HTTP_BODY_BYTES {
+        return Err("body too large".into());
+    }
+
+    let body_start = header_end + 4;
+    let mut body = Vec::with_capacity(content_len);
+    body.extend_from_slice(&buf[body_start..]);
+    while body.len() < content_len {
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp))
+            .await
+            .map_err(|_| "body timeout".to_string())?
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        let take = n.min(content_len - body.len());
+        body.extend_from_slice(&tmp[..take]);
+    }
+    body.truncate(content_len);
+
+    Ok(ParsedHttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    origin: Option<&str>,
+    body: &[u8],
+) {
+    let cors = origin
+        .filter(|o| is_loopback_origin(o))
+        .map(|o| {
+            format!(
+                "Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, PUT, POST, OPTIONS\r\nVary: Origin\r\n"
+            )
+        })
+        .unwrap_or_default();
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes()).await;
+    if !body.is_empty() {
+        let _ = stream.write_all(body).await;
+    }
+    let _ = stream.flush().await;
+}
+
+fn json_bytes(v: &Value) -> Vec<u8> {
+    serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+fn auth_bearer_matches(headers: &HashMap<String, String>, expected_token: &str) -> bool {
+    let Some(auth) = headers.get("authorization") else {
+        return false;
+    };
+    let Some(given) = auth
+        .strip_prefix("Bearer ")
+        .or_else(|| auth.strip_prefix("bearer "))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    verify_slices_are_equal(given.as_bytes(), expected_token.as_bytes()).is_ok()
+}
+
+fn parse_query_params(query: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        out.insert(percent_decode(k), percent_decode(v));
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push(((hi << 4) | lo) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+async fn handle_http_conn(mut stream: TcpStream, rt: RuntimeState, token: String) {
+    let req = match read_http_request(&mut stream).await {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+
+    let origin = req.headers.get("origin").map(String::as_str);
+    if let Some(orig) = origin {
+        if !is_loopback_origin(orig) {
+            let err = json_bytes(&json!({ "ok": false, "error": "foreign origin rejected" }));
+            write_http_response(&mut stream, 403, "Forbidden", None, &err).await;
+            return;
+        }
+    }
+
+    if req.method == "OPTIONS" {
+        write_http_response(&mut stream, 204, "No Content", origin, b"").await;
+        return;
+    }
+
+    if req.method == "GET" && req.path == "/api/bridge/health" {
+        let cfg = current_config();
+        let active_routes = cfg
+            .routes
+            .iter()
+            .filter(|r| r.mode != RouteMode::Ignore)
+            .count();
+        let body = json_bytes(&json!({
+            "ok": true,
+            "tool": "LuxPilot",
+            "version": "0.1.0",
+            "logged_in": api::is_logged_in(),
+            "routes_active": active_routes,
+        }));
+        write_http_response(&mut stream, 200, "OK", origin, &body).await;
+        return;
+    }
+
+    if !auth_bearer_matches(&req.headers, &token) {
+        let err = json_bytes(&json!({ "ok": false, "error": "unauthorized" }));
+        write_http_response(&mut stream, 401, "Unauthorized", origin, &err).await;
+        return;
+    }
+
+    let (status, reason, body) = dispatch_authenticated_route(&rt, &req).await;
+    write_http_response(&mut stream, status, reason, origin, &body).await;
+}
+
+#[derive(Deserialize)]
+struct UpdateRoutesPayload {
+    default_1on1_mode: Option<DefaultOneOnOneMode>,
+    routes: Vec<GroupRoute>,
+}
+
+#[derive(Deserialize)]
+struct BridgeSendPayload {
+    thread_id: String,
+    text: String,
+    #[allow(dead_code)]
+    inquiry_id: Option<String>,
+}
+
+async fn dispatch_authenticated_route(
+    rt: &RuntimeState,
+    req: &ParsedHttpRequest,
+) -> (u16, &'static str, Vec<u8>) {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/bridge/threads") => {
+            let cfg = current_config();
+            let threads = tokio::task::spawn_blocking(api::threads_local_instant)
+                .await
+                .unwrap_or_default();
+            let items: Vec<ThreadCatalogItem> = threads
+                .into_iter()
+                .filter(|th| !th.id.trim().is_empty() && !th.cloud)
+                .map(|th| {
+                    let route = resolve_route(&cfg, &th.id, &th.name, th.group);
+                    ThreadCatalogItem {
+                        group_id: th.id,
+                        group_name: th.name,
+                        is_group: th.group,
+                        routed_mode: route.mode,
+                        owner_label: route.owner_label,
+                        source_tag: route.source_tag,
+                        last_ts: th.last_ts,
+                    }
+                })
+                .collect();
+            (200, "OK", serde_json::to_vec(&items).unwrap_or_else(|_| b"[]".to_vec()))
+        }
+        ("GET", "/api/bridge/routes") => {
+            let cfg = current_config();
+            (200, "OK", serde_json::to_vec(&cfg).unwrap_or_else(|_| b"{}".to_vec()))
+        }
+        ("PUT", "/api/bridge/routes") => {
+            let Ok(patch) = serde_json::from_slice::<UpdateRoutesPayload>(&req.body) else {
+                return (400, "Bad Request", json_bytes(&json!({ "ok": false, "error": "invalid routes JSON" })));
+            };
+            let mut updated = current_config();
+            if let Some(m) = patch.default_1on1_mode {
+                updated.default_1on1_mode = m;
+            }
+            updated.routes = patch.routes;
+
+            let cfg_cache = rt.cfg.clone();
+            let cfg_save = updated.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                let mtime = write_json_atomic(&config_path(), &cfg_save)?;
+                if let Ok(mut g) = cfg_cache.write() {
+                    g.cfg = cfg_save.clone();
+                    g.mtime = mtime;
+                }
+                Ok::<LuxPilotConfig, String>(cfg_save)
+            })
+            .await;
+
+            match saved {
+                Ok(Ok(cfg_out)) => (200, "OK", serde_json::to_vec(&cfg_out).unwrap_or_else(|_| b"{}".to_vec())),
+                Ok(Err(e)) | Err(e) => {
+                    let msg = e.to_string();
+                    (500, "Internal Server Error", json_bytes(&json!({ "ok": false, "error": msg })))
+                }
+            }
+        }
+        ("GET", "/api/bridge/messages") => {
+            if !api::is_logged_in() {
+                return (503, "Service Unavailable", json_bytes(&json!({ "ok": false, "error": "zalo session not logged in" })));
+            }
+            let params = parse_query_params(&req.query);
+            let tid = params.get("thread_id").map(|s| s.trim().to_string()).unwrap_or_default();
+            if tid.is_empty() {
+                return (400, "Bad Request", json_bytes(&json!({ "ok": false, "error": "missing thread_id" })));
+            }
+            let since_ts = params.get("since_ts").and_then(|s| s.parse::<i64>().ok()).filter(|&v| v > 0);
+            let before_ts = params.get("before_ts").and_then(|s| s.parse::<i64>().ok()).filter(|&v| v > 0);
+            let limit = params
+                .get("limit")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(50)
+                .clamp(1, 100);
+
+            let cfg = current_config();
+            let tid_q = tid.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let is_group = api::luxpilot_is_group(&tid_q);
+                let tname = api::thread_name_from_db(&tid_q).unwrap_or_default();
+                let route = resolve_route(&cfg, &tid_q, &tname, is_group);
+                if route.mode == RouteMode::Ignore {
+                    return Err((403u16, "Forbidden", "thread is routed as ignore".to_string()));
+                }
+                let msgs = api::luxpilot_history_local(&tid_q, before_ts, since_ts, limit)
+                    .map_err(|e| (500u16, "Internal Server Error", e))?;
+                let items: Vec<ZaloMessageEnvelope> = msgs
+                    .iter()
+                    .map(|m| message_to_envelope(&tid_q, is_group, &route, m))
+                    .collect();
+                Ok((route.mode, items))
+            })
+            .await;
+
+            match res {
+                Ok(Ok((mode, items))) => (
+                    200,
+                    "OK",
+                    json_bytes(&json!({
+                        "ok": true,
+                        "thread_id": tid,
+                        "routed_mode": mode,
+                        "items": items,
+                    })),
+                ),
+                Ok(Err((code, reason, msg))) => (code, reason, json_bytes(&json!({ "ok": false, "error": msg }))),
+                Err(e) => (500, "Internal Server Error", json_bytes(&json!({ "ok": false, "error": e.to_string() }))),
+            }
+        }
+        ("POST", "/api/bridge/send") => {
+            if !api::is_logged_in() {
+                return (503, "Service Unavailable", json_bytes(&json!({ "ok": false, "error": "zalo session not logged in" })));
+            }
+            let Ok(payload) = serde_json::from_slice::<BridgeSendPayload>(&req.body) else {
+                return (400, "Bad Request", json_bytes(&json!({ "ok": false, "error": "invalid JSON body" })));
+            };
+            let tid = payload.thread_id.trim().to_string();
+            let text = payload.text.trim().to_string();
+            if tid.is_empty() || text.is_empty() {
+                return (400, "Bad Request", json_bytes(&json!({ "ok": false, "error": "thread_id and text are required" })));
+            }
+            if text.chars().count() > MAX_SEND_TEXT_CHARS {
+                return (400, "Bad Request", json_bytes(&json!({ "ok": false, "error": "text exceeds 4000 characters" })));
+            }
+
+            let cfg = current_config();
+            let tid_chk = tid.clone();
+            let allowed = tokio::task::spawn_blocking(move || {
+                let is_group = api::luxpilot_is_group(&tid_chk);
+                let tname = api::thread_name_from_db(&tid_chk).unwrap_or_default();
+                resolve_route(&cfg, &tid_chk, &tname, is_group).mode == RouteMode::CustomerChat
+            })
+            .await
+            .unwrap_or(false);
+
+            if !allowed {
+                return (
+                    403,
+                    "Forbidden",
+                    json_bytes(&json!({ "ok": false, "error": "send allowed only on customer_chat routes" })),
+                );
+            }
+
+            if let Ok(mut lim) = rt.rate_limiter.lock() {
+                if let Err(wait_ms) = lim.check_and_record(Instant::now()) {
+                    return (
+                        429,
+                        "Too Many Requests",
+                        json_bytes(&json!({ "ok": false, "error": "rate limit exceeded", "retry_after_ms": wait_ms })),
+                    );
+                }
+            }
+
+            match api::send_text(&tid, &text).await {
+                Ok((client_id, message_id)) => {
+                    let _ = rt.ui_tx.send((
+                        "luxpilot-sent".to_string(),
+                        json!({
+                            "thread_id": tid,
+                            "text": text,
+                            "client_id": client_id,
+                            "message_id": message_id,
+                        }),
+                    ));
+                    (
+                        200,
+                        "OK",
+                        json_bytes(&json!({
+                            "ok": true,
+                            "client_id": client_id,
+                            "message_id": message_id,
+                        })),
+                    )
+                }
+                Err(e) => (502, "Bad Gateway", json_bytes(&json!({ "ok": false, "error": e }))),
+            }
+        }
+        _ => (404, "Not Found", json_bytes(&json!({ "ok": false, "error": "not found" }))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_validation_blocks_remote_hosts() {
+        assert_eq!(
+            validate_loopback_base_url("http://127.0.0.1:8765/").unwrap(),
+            "http://127.0.0.1:8765"
+        );
+        assert!(validate_loopback_base_url("http://localhost:8765").is_ok());
+        assert!(validate_loopback_base_url("http://[::1]:8765").is_ok());
+        assert!(validate_loopback_base_url("https://127.0.0.1:8765").is_err());
+        assert!(validate_loopback_base_url("http://192.168.1.20:8765").is_err());
+        assert!(validate_loopback_base_url("http://example.com:8765").is_err());
+
+        assert!(validate_loopback_bind("127.0.0.1:8766").is_ok());
+        assert!(validate_loopback_bind("[::1]:8766").is_ok());
+        assert!(validate_loopback_bind("0.0.0.0:8766").is_err());
+
+        assert!(is_loopback_origin("http://127.0.0.1:8765"));
+        assert!(is_loopback_origin("http://localhost:3000"));
+        assert!(!is_loopback_origin("https://evil.example"));
+    }
+
+    #[test]
+    fn route_resolution_prefers_id_then_name_then_1on1_default() {
+        let cfg = LuxPilotConfig {
+            enabled: true,
+            default_1on1_mode: DefaultOneOnOneMode::Ignore,
+            routes: vec![
+                GroupRoute {
+                    group_id: "511554".into(),
+                    group_name: "Kho CG".into(),
+                    owner_label: "Anh Minh".into(),
+                    source_tag: "zalo_minh_cg".into(),
+                    mode: RouteMode::IngestRoom,
+                },
+                GroupRoute {
+                    group_id: "".into(),
+                    group_name: "Khách Lan".into(),
+                    owner_label: "".into(),
+                    source_tag: "zalo_vip".into(),
+                    mode: RouteMode::CustomerChat,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let r1 = resolve_route(&cfg, "511554", "Renamed CG", true);
+        assert_eq!(r1.mode, RouteMode::IngestRoom);
+        assert_eq!(r1.owner_label, "Anh Minh");
+        assert_eq!(r1.source_tag, "zalo_minh_cg");
+
+        let r2 = resolve_route(&cfg, "999888", "  khách lan ", false);
+        assert_eq!(r2.mode, RouteMode::CustomerChat);
+        assert_eq!(r2.source_tag, "zalo_vip");
+
+        let r3 = resolve_route(&cfg, "777777", "Random Group", true);
+        assert_eq!(r3.mode, RouteMode::Ignore);
+
+        let mut cfg_1on1 = cfg.clone();
+        cfg_1on1.default_1on1_mode = DefaultOneOnOneMode::CustomerChat;
+        let r4 = resolve_route(&cfg_1on1, "100001", "Khách mới", false);
+        assert_eq!(r4.mode, RouteMode::CustomerChat);
+        let r5 = resolve_route(&cfg_1on1, "777777", "Random Group", true);
+        assert_eq!(r5.mode, RouteMode::Ignore);
+    }
+
+    #[test]
+    fn dedup_ring_evicts_oldest_at_cap() {
+        let mut ring = DedupRing::default();
+        for i in 0..DEDUP_CAP {
+            assert!(ring.insert_if_new(format!("k:{i}")));
+            assert!(!ring.insert_if_new(format!("k:{i}")));
+        }
+        assert!(ring.insert_if_new("k:new".into()));
+        assert!(ring.insert_if_new("k:0".into()));
+    }
+
+    #[test]
+    fn rate_limiter_enforces_spacing_and_minute_budget() {
+        let mut lim = SendRateLimiter::default();
+        let t0 = Instant::now();
+        assert!(lim.check_and_record(t0).is_ok());
+        assert!(lim.check_and_record(t0 + Duration::from_millis(500)).is_err());
+
+        for i in 1..SEND_MAX_PER_MIN {
+            assert!(lim.check_and_record(t0 + Duration::from_secs(i as u64 * 2)).is_ok());
+        }
+        assert!(lim
+            .check_and_record(t0 + Duration::from_secs(SEND_MAX_PER_MIN as u64 * 2))
+            .is_err());
+        assert!(lim.check_and_record(t0 + Duration::from_secs(62)).is_ok());
+    }
+
+    #[test]
+    fn bearer_check_uses_constant_time_match() {
+        let mut headers = HashMap::new();
+        assert!(!auth_bearer_matches(&headers, "secret-token-value-123456"));
+        headers.insert("authorization".into(), "Bearer wrong".into());
+        assert!(!auth_bearer_matches(&headers, "secret-token-value-123456"));
+        headers.insert("authorization".into(), "Bearer secret-token-value-123456".into());
+        assert!(auth_bearer_matches(&headers, "secret-token-value-123456"));
+    }
+
+    #[test]
+    fn query_param_parser_decodes_encoded_values() {
+        let params = parse_query_params("thread_id=511%20554&since_ts=1700000000000&limit=50");
+        assert_eq!(params.get("thread_id").map(String::as_str), Some("511 554"));
+        assert_eq!(params.get("since_ts").map(String::as_str), Some("1700000000000"));
+        assert_eq!(params.get("limit").map(String::as_str), Some("50"));
+    }
+}

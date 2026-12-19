@@ -27,6 +27,8 @@ use sha2::Sha256;
 const KEYRING_SERVICE: &str = "me.zalo.lite.unofficial";
 #[cfg(not(test))]
 const MASTER_KEY_USER: &str = "master_key_v1";
+#[cfg(not(test))]
+const LUXPILOT_TOKEN_USER: &str = "luxpilot_bearer_v1";
 const HKDF_SALT: &[u8] = b"zalux-r-vault-v1";
 const ARGON2_PREFIX: &str = "argon2id$";
 
@@ -242,6 +244,50 @@ pub fn current_db_key_hex(uid: &str) -> Option<String> {
     }
     let master = load_or_create_master_key()?;
     Some(derive_db_key_hex(&master, uid))
+}
+
+/// Đọc hoặc khởi tạo bearer token 32-byte (64 hex) của LuxPilot trong OS Keyring.
+/// Không bao giờ ghi token dạng rõ xuống đĩa; hỗ trợ override qua biến môi trường `LUXPILOT_TOKEN` trong RAM.
+pub fn load_or_create_luxpilot_token() -> Result<String, String> {
+    if let Ok(env_tok) = std::env::var("LUXPILOT_TOKEN") {
+        let trimmed = env_tok.trim();
+        if trimmed.len() >= 24 {
+            return Ok(trimmed.to_string());
+        }
+    }
+    static TOKEN_CACHE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    let lock = TOKEN_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some(tok) = g.as_ref() {
+            return Ok(tok.clone());
+        }
+    }
+    #[cfg(test)]
+    let token = encode_hex(&random_bytes::<32>()?);
+    #[cfg(not(test))]
+    let token = {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, LUXPILOT_TOKEN_USER)
+            .map_err(|e| e.to_string())?;
+        match entry.get_password() {
+            Ok(existing) => {
+                let t = existing.trim().to_string();
+                if t.len() < 24 {
+                    return Err("luxpilot_bearer_v1 trong OS Keyring quá ngắn — từ chối ghi đè".into());
+                }
+                t
+            }
+            Err(keyring::Error::NoEntry) => {
+                let fresh = encode_hex(&random_bytes::<32>()?);
+                entry.set_password(&fresh).map_err(|e| e.to_string())?;
+                fresh
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    if let Ok(mut g) = lock.lock() {
+        *g = Some(token.clone());
+    }
+    Ok(token)
 }
 
 /// Mã hoá `{secret_key, cookies}` bằng AES-256-GCM (AAD = `uid`), trả về chuỗi base64 (`nonce || ct`).

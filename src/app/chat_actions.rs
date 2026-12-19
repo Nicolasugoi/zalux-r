@@ -1010,6 +1010,7 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                     }
                 }
                 let labels = api::cached_labels().labels;
+                crate::luxpilot::sync_threads_catalog(&list);
                 store.update(cx, |s, cx| {
                     let changed = s.threads != list
                         || s.conv_labels != labels
@@ -3026,6 +3027,9 @@ pub fn send_text_payload(
         s.sync_active_draft(now_ms());
         s.sticker_open = false;
         cx.emit(AppEvent::ComposerSetDraft(String::new()));
+        if let Some((inq_id, ai_sug)) = s.luxpilot_feedback.remove(&tid) {
+            crate::luxpilot::spawn_feedback(inq_id, ai_sug, text.clone());
+        }
 
         let reply = s.reply_to.take();
         let is_group = s.threads.iter().any(|t| t.id == tid && t.group);

@@ -74,7 +74,45 @@ pub fn save_wallpaper(
 }
 
 pub fn take_events() -> Option<UnboundedReceiver<(String, Value)>> {
-    shared().events.lock().ok()?.take()
+    let rx = shared().events.lock().ok()?.take()?;
+    Some(crate::luxpilot::tap_events(rx, shared().tx.clone()))
+}
+
+pub fn data_dir() -> std::path::PathBuf {
+    core().data_dir.clone()
+}
+
+pub fn is_logged_in() -> bool {
+    core().current_uid().is_some()
+}
+
+pub fn luxpilot_is_group(tid: &str) -> bool {
+    let t = tid.trim();
+    !t.is_empty()
+        && (core().db.group_ids().contains(t)
+            || core().db.conversation_type(t).as_deref() == Some("group"))
+}
+
+pub fn luxpilot_history_local(
+    tid: &str,
+    before_ts: Option<i64>,
+    after_ts: Option<i64>,
+    limit: u32,
+) -> Result<Vec<Message>, String> {
+    let clamped = limit.clamp(1, 100);
+    let vals = match (after_ts, before_ts) {
+        (Some(after), Some(before)) => {
+            let mut rows = core().history_local(tid, None, Some(after), 200)?;
+            rows.retain(|v| v.get("ts").and_then(|x| x.as_i64()).unwrap_or(0) < before);
+            rows.truncate(clamped as usize);
+            rows
+        }
+        (Some(after), None) => core().history_local(tid, None, Some(after), clamped)?,
+        (None, b) => core().history_local(tid, b, None, clamped)?,
+    };
+    let mut out: Vec<Message> = vals.iter().map(message_from_row).collect();
+    out.sort_by_key(|m| m.ts);
+    Ok(out)
 }
 
 /// Sender để `SystemManager` đẩy sự kiện desktop vào event pump của App.

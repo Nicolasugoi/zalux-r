@@ -763,6 +763,9 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
             .detach();
         }
         "system-event" => handle_system_event(store, payload, cx),
+        "luxpilot-suggest" | "luxpilot-sent" => {
+            crate::luxpilot::handle_ui_event(store, ev, payload, cx);
+        }
         "legacy-session-incomplete" => store.update(cx, |s, cx| {
             let msg = i18n::t(
                 s.lang(),

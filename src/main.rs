@@ -13,6 +13,8 @@ mod api;
 mod app;
 mod emoji_shortcode;
 mod i18n;
+#[allow(dead_code)]
+mod luxpilot;
 mod message_code;
 mod reaction;
 mod selftest;

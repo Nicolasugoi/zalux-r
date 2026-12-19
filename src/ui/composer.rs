@@ -2749,6 +2749,18 @@ impl ComposerView {
                     }))
                     .child("Aa"),
             )
+            .when(crate::luxpilot::is_customer_chat_active(&self.store, cx), |el| {
+                let busy = {
+                    let s = self.store.read(cx);
+                    s.luxpilot_busy_tid.is_some() && s.luxpilot_busy_tid == s.active
+                };
+                el.child(crate::luxpilot::render_ai_pill(
+                    self.store.clone(),
+                    busy,
+                    lang,
+                    pal,
+                ))
+            })
             .child(div().flex_1())
             .child(
                 div()
@@ -2986,6 +2998,22 @@ impl Render for ComposerView {
                 pal,
                 window,
                 cx,
+            ));
+        }
+
+        // Thanh gợi ý trả lời từ LuxPilot (chỉ hiện khi có gợi ý cho hội thoại hiện tại).
+        let luxpilot_sug = {
+            let s = self.store.read(cx);
+            s.active
+                .as_deref()
+                .and_then(|aid| s.luxpilot_suggestions.get(aid).cloned())
+        };
+        if let Some(ref sug) = luxpilot_sug {
+            root = root.child(crate::luxpilot::render_suggestion_bar(
+                self.store.clone(),
+                sug,
+                lang,
+                pal,
             ));
         }
 

@@ -317,6 +317,9 @@ pub struct AppStore {
     pub media_cache_rev: u64,
     /// Cảnh báo khi OS Keyring không khả dụng (phiên đang chạy an toàn ở chế độ chỉ lưu RAM).
     pub keyring_warning: Option<String>,
+    pub luxpilot_suggestions: HashMap<String, crate::luxpilot::ChatSuggestion>,
+    pub luxpilot_busy_tid: Option<String>,
+    pub luxpilot_feedback: HashMap<String, (String, String)>,
 }
 
 impl EventEmitter<AppEvent> for AppStore {}
@@ -579,6 +582,9 @@ impl AppStore {
             global_msg_search_limit: 20,
             media_cache_rev: 0,
             keyring_warning: None,
+            luxpilot_suggestions: HashMap::new(),
+            luxpilot_busy_tid: None,
+            luxpilot_feedback: HashMap::new(),
         }
     }
 
@@ -1085,6 +1091,9 @@ impl AppStore {
         self.unread_below = 0;
         self.uploads.clear();
         self.keyring_warning = None;
+        self.luxpilot_suggestions.clear();
+        self.luxpilot_busy_tid = None;
+        self.luxpilot_feedback.clear();
         self.react_for = None;
         self.react_more_open = false;
         self.react_detail = None;
