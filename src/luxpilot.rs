@@ -77,6 +77,54 @@ impl DefaultOneOnOneMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyLanguage {
+    #[default]
+    Vi,
+    En,
+    Auto,
+}
+
+impl ReplyLanguage {
+    fn code(self, message: &str) -> &'static str {
+        match self {
+            Self::Vi => "vi",
+            Self::En => "en",
+            Self::Auto => {
+                let message = message.to_lowercase();
+                if message.chars().any(|ch| {
+                    "ăâđêôơưàáãèéìíòóõùúý\u{0300}\u{0301}\u{0302}\u{0303}\u{0306}\u{0309}\u{031b}\u{0323}"
+                        .contains(ch)
+                        || ('\u{1ea0}'..='\u{1ef9}').contains(&ch)
+                }) {
+                    return "vi";
+                }
+
+                // shortcut: common English words only, upgrade if real chats need broader detection
+                let english_words = [
+                    "can", "could", "please", "would", "the", "is", "this", "you", "your",
+                    "how", "what", "when", "where", "i", "need", "want", "property", "available",
+                ];
+                let words = message.split(|ch: char| !ch.is_ascii_alphabetic());
+                if matches!(
+                    message.trim_matches(|ch: char| !ch.is_ascii_alphabetic()),
+                    "hello" | "thanks" | "thank you"
+                ) || words
+                    .filter(|word| english_words.contains(word))
+                    .take(2)
+                    .count()
+                    == 2
+                {
+                    "en"
+                } else {
+                    "vi"
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct GroupRoute {
@@ -94,6 +142,7 @@ pub struct LuxPilotConfig {
     pub real_estate_base_url: String,
     pub bind_addr: String,
     pub default_1on1_mode: DefaultOneOnOneMode,
+    pub reply_language: ReplyLanguage,
     pub ingest_include_self: bool,
     pub ingest_max_age_secs: u64,
     pub suggest_max_age_secs: u64,
@@ -107,6 +156,7 @@ impl Default for LuxPilotConfig {
             real_estate_base_url: "http://127.0.0.1:8765".to_string(),
             bind_addr: "127.0.0.1:8766".to_string(),
             default_1on1_mode: DefaultOneOnOneMode::Ignore,
+            reply_language: ReplyLanguage::Vi,
             ingest_include_self: false,
             ingest_max_age_secs: 86_400,
             suggest_max_age_secs: 300,
@@ -838,19 +888,13 @@ async fn fetch_and_emit_suggestion(
         })
         .collect();
 
-    let lang_code = if matches!(crate::system::window_state::settings().lang.as_str(), "en" | "EN") {
-        "en"
-    } else {
-        "vi"
-    };
-
     let req_body = json!({
         "channel": "zalo",
         "sender_id": if sender_id.trim().is_empty() { tid } else { sender_id },
         "sender_name": if sender_name.trim().is_empty() { Value::Null } else { Value::String(sender_name.to_string()) },
         "message_text": message_text,
         "conversation_history": conv_lines,
-        "language": lang_code,
+        "language": cfg.reply_language.code(message_text),
     });
 
     let url = format!("{base}/api/inquiries/suggest");
@@ -1795,6 +1839,36 @@ async fn dispatch_authenticated_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_language_settings_default_and_override_message_language() {
+        let default: LuxPilotConfig = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(default.reply_language.code("Is this available?"), "vi");
+
+        for (setting, message) in [("vi", "Is this available?"), ("en", "Căn này còn không?")] {
+            let cfg: LuxPilotConfig =
+                serde_json::from_value(json!({"reply_language": setting})).unwrap();
+            assert_eq!(cfg.reply_language.code(message), setting);
+            assert_eq!(
+                serde_json::to_value(cfg).unwrap()["reply_language"],
+                setting
+            );
+        }
+    }
+
+    #[test]
+    fn auto_reply_language_detects_english_and_defaults_to_vietnamese() {
+        let cfg: LuxPilotConfig =
+            serde_json::from_value(json!({"reply_language": "auto"})).unwrap();
+        assert_eq!(cfg.reply_language.code("Can I book a viewing?"), "en");
+        assert_eq!(cfg.reply_language.code("Thanks!"), "en");
+        assert_eq!(cfg.reply_language.code("Is this ở Hà Nội?"), "vi");
+        assert_eq!(cfg.reply_language.code("Can nay con khong?"), "vi");
+        assert_eq!(cfg.reply_language.code("Da\u{0323}"), "vi");
+        assert_eq!(cfg.reply_language.code("Ok"), "vi");
+        assert_eq!(cfg.reply_language.code("👍"), "vi");
+        assert_eq!(serde_json::to_value(cfg).unwrap()["reply_language"], "auto");
+    }
 
     #[test]
     fn loopback_validation_blocks_remote_hosts() {
