@@ -831,9 +831,33 @@ impl RootShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Đang ghi phím tắt trong Settings: ủy quyền cho recorder, không kích hoạt shortcut nền.
+        if self.store.read(cx).settings_open
+            && self.settings_modal.read(cx).is_recording_hotkey_pub()
+        {
+            self.settings_modal.update(cx, |m, cx| {
+                m.try_handle_recording_key_down(event, window, cx);
+            });
+            cx.stop_propagation();
+            return;
+        }
+
         let key = event.keystroke.key.as_str();
         let ctrl_or_cmd = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let shift = event.keystroke.modifiers.shift;
+        let hotkeys = self.store.read(cx).shell_settings.hotkeys.clone();
+        let mods = &event.keystroke.modifiers;
+        let matches_hotkey = |combo: &str| {
+            system::window_state::HotkeyPrefs::matches_keystroke(
+                combo,
+                key,
+                mods.control,
+                mods.platform,
+                mods.alt,
+                mods.shift,
+                cfg!(target_os = "macos"),
+            )
+        };
 
         if key == "escape" {
             if self.droplet_dragging {
@@ -962,12 +986,7 @@ impl RootShell {
             return;
         }
 
-        let quit_modifier = if cfg!(target_os = "macos") {
-            event.keystroke.modifiers.control
-        } else {
-            ctrl_or_cmd
-        };
-        if quit_modifier && !shift && key.eq_ignore_ascii_case("q") {
+        if matches_hotkey(&hotkeys.quit_app) {
             self.store.update(cx, |_, cx| {
                 cx.emit(AppEvent::QuitApp);
             });
@@ -975,7 +994,7 @@ impl RootShell {
             return;
         }
 
-        if ctrl_or_cmd && !shift && key.eq_ignore_ascii_case("b") {
+        if matches_hotkey(&hotkeys.toggle_sidebar) {
             let (logged_in, is_mobile, rail_tab, has_active, compact, drawer_open) = {
                 let s = self.store.read(cx);
                 (
@@ -1023,7 +1042,9 @@ impl RootShell {
         } else {
             event.keystroke.modifiers.control
         };
-        if find_modifier && key.eq_ignore_ascii_case("f") {
+        let find_in_chat_match = matches_hotkey(&hotkeys.find_in_chat);
+        let find_global_match = matches_hotkey(&hotkeys.find_global);
+        if find_in_chat_match || find_global_match || (find_modifier && key.eq_ignore_ascii_case("f")) {
             let (logged_in, has_active, rail_tab, need_drawer) = {
                 let s = self.store.read(cx);
                 (
@@ -1034,7 +1055,20 @@ impl RootShell {
                 )
             };
             if logged_in {
-                match resolve_find_shortcut(find_modifier, shift, key, has_active, rail_tab) {
+                let custom_action = if find_global_match {
+                    Some(FindShortcutAction::GlobalSearch)
+                } else if find_in_chat_match {
+                    Some(if has_active && rail_tab == 0 {
+                        FindShortcutAction::ChatSearch
+                    } else {
+                        FindShortcutAction::GlobalSearch
+                    })
+                } else {
+                    None
+                };
+                match custom_action
+                    .or_else(|| resolve_find_shortcut(find_modifier, shift, key, has_active, rail_tab))
+                {
                     Some(FindShortcutAction::ChatSearch) => {
                         // Bấm `Ctrl/Cmd+F` lần nữa chỉ focus lại ô tìm kiếm, KHÔNG đóng hộp;
                         // đóng bằng `Esc` hoặc nút `×` (#192).
@@ -1069,7 +1103,7 @@ impl RootShell {
             return;
         }
 
-        if ctrl_or_cmd && key.eq_ignore_ascii_case("k") {
+        if matches_hotkey(&hotkeys.quick_switch) {
             let (logged_in, need_drawer) = {
                 let s = self.store.read(cx);
                 (
@@ -1094,7 +1128,24 @@ impl RootShell {
             return;
         }
 
-        if (ctrl_or_cmd && key == ",") || (ctrl_or_cmd && shift && key.eq_ignore_ascii_case("p")) {
+        // Khoá ứng dụng: mirror đường capture Ctrl+L sẵn có của app_lock::track
+        // (shortcut() tự chuyển Unlock khi đã có PIN, Create khi chưa có).
+        // `screenshot_with_zalux` / `screenshot_hide_zalux` sẽ nối ở Slice S6.
+        if matches_hotkey(&hotkeys.lock_app) {
+            self.store.update(cx, |s, cx| {
+                s.app_lock.shortcut();
+                if s.app_lock.locked() {
+                    s.emit_incoming_call_window(cx);
+                }
+                cx.notify();
+            });
+            cx.stop_propagation();
+            return;
+        }
+
+        if matches_hotkey(&hotkeys.open_settings)
+            || (ctrl_or_cmd && shift && key.eq_ignore_ascii_case("p"))
+        {
             if self.store.read(cx).logged_in {
                 self.store.update(cx, |s, cx| {
                     s.settings_open = !s.settings_open;
@@ -1709,7 +1760,11 @@ impl Render for RootShell {
             .font_family(theme::current_ui_font_family())
             .bg(pal.bg)
             .text_color(pal.text);
-        root = app_lock::track(root, &self.store, cx);
+        let hotkey_recording = self.store.read(cx).settings_open
+            && self.settings_modal.read(cx).is_recording_hotkey_pub();
+        if !hotkey_recording {
+            root = app_lock::track(root, &self.store, cx);
+        }
         root.text_style().font_fallbacks = Some(emoji_fallbacks);
 
         if needs_csd {

@@ -123,6 +123,9 @@ pub enum IconKind {
     Contrast,
     Globe,
     Sliders,
+    Screenshot,
+    ScanText,
+    Keyboard,
 }
 
 /// Trả về dữ liệu SVG tĩnh cho từng loại biểu tượng [`IconKind`].
@@ -386,6 +389,15 @@ pub fn svg_bytes(kind: IconKind) -> &'static [u8] {
         IconKind::Sliders => icon_svg!(
             r#"<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>"#
         ),
+        IconKind::Screenshot => icon_svg!(
+            r#"<path d="M3 8V5a2 2 0 0 1 2-2h3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M21 16v3a2 2 0 0 1-2 2h-3"/><path d="M8 21H5a2 2 0 0 1-2-2v-3"/><circle cx="12" cy="12" r="3.2"/><path d="M12 5.5v2M12 16.5v2M5.5 12h2M16.5 12h2"/>"#
+        ),
+        IconKind::ScanText => icon_svg!(
+            r#"<path d="M3 8V5a2 2 0 0 1 2-2h3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M21 16v3a2 2 0 0 1-2 2h-3"/><path d="M8 21H5a2 2 0 0 1-2-2v-3"/><line x1="7" y1="9" x2="17" y2="9"/><line x1="7" y1="12.5" x2="14.5" y2="12.5"/><line x1="7" y1="16" x2="16" y2="16"/>"#
+        ),
+        IconKind::Keyboard => icon_svg!(
+            r#"<rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01"/><path d="M6 14h.01M18 14h.01"/><rect x="9" y="13" width="6" height="2.6" rx="1.3"/>"#
+        ),
     }
 }
 
@@ -483,6 +495,9 @@ pub const fn icon_path(kind: IconKind) -> &'static str {
         IconKind::Moon => "icons/moon.svg",
         IconKind::Globe => "icons/globe.svg",
         IconKind::Sliders => "icons/sliders.svg",
+        IconKind::Screenshot => "icons/screenshot.svg",
+        IconKind::ScanText => "icons/scan-text.svg",
+        IconKind::Keyboard => "icons/keyboard.svg",
     }
 }
 
@@ -579,6 +594,9 @@ fn icon_from_path(path: &str) -> Option<IconKind> {
         "icons/moon.svg" => IconKind::Moon,
         "icons/globe.svg" => IconKind::Globe,
         "icons/sliders.svg" => IconKind::Sliders,
+        "icons/screenshot.svg" => IconKind::Screenshot,
+        "icons/scan-text.svg" => IconKind::ScanText,
+        "icons/keyboard.svg" => IconKind::Keyboard,
         _ => return None,
     })
 }
