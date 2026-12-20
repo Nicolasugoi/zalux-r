@@ -304,6 +304,11 @@ pub struct AppStore {
     pub downloading_files: HashSet<String>,
     pub select_mode: bool,
     pub selected_msgs: Vec<usize>,
+    /// Mốc chọn cho Shift+Click / kéo chọn (#199): chỉ số tin nhắn neo dải chọn.
+    pub select_anchor: Option<usize>,
+    pub select_drag_active: bool,
+    pub select_drag_mode_add: bool,
+    pub select_drag_base: Vec<usize>,
     pub forward_batch: Option<Vec<usize>>,
     pub msg_preview_modal: Option<MsgPreviewModalState>,
 
@@ -569,6 +574,10 @@ impl AppStore {
             downloading_files: HashSet::new(),
             select_mode: false,
             selected_msgs: Vec::new(),
+            select_anchor: None,
+            select_drag_active: false,
+            select_drag_mode_add: true,
+            select_drag_base: Vec::new(),
             forward_batch: None,
             msg_preview_modal: None,
             playing_voice_url: None,
@@ -1169,6 +1178,10 @@ impl AppStore {
         self.storage_modal_open = false;
         self.select_mode = false;
         self.selected_msgs.clear();
+        self.select_anchor = None;
+        self.select_drag_active = false;
+        self.select_drag_mode_add = true;
+        self.select_drag_base.clear();
         self.forward_for = None;
         self.forward_batch = None;
         self.forward_media = None;
@@ -1380,7 +1393,6 @@ impl AppStore {
         let ids: Vec<String> = self
             .notifications
             .iter()
-            .filter(|n| n.kind != "unread")
             .map(|n| n.id.clone())
             .collect();
         self.extend_notif_read_ids(ids);

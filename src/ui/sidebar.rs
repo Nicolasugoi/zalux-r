@@ -3604,20 +3604,10 @@ impl SidebarView {
                                     .hover(move |s| s.bg(pal.surface3))
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
-                                        st_mark.update(cx, |s, cx| {
-                                            let l = s.lang();
-                                            s.mark_all_notifs_read();
-                                            s.show_toast(
-                                                t(
-                                                    l,
-                                                    "Đã đánh dấu tất cả thông báo là đã xem",
-                                                    "Marked all notifications as read",
-                                                ),
-                                                false,
-                                                cx,
-                                            );
-                                            cx.notify();
-                                        });
+                                        social_actions::mark_all_notifications_read_now(
+                                            st_mark.clone(),
+                                            cx,
+                                        );
                                     })
                                     .child(icon(IconKind::CheckDouble, 15.0, pal.text2)),
                             )

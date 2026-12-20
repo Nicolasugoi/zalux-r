@@ -1252,6 +1252,7 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
         s.send_card_open = false;
         s.select_mode = false;
         s.selected_msgs.clear();
+        clear_select_drag_state(s);
         s.forward_batch = None;
         s.forward_media = None;
         s.side_ctx = None;
@@ -1448,6 +1449,7 @@ fn remove_deleted_from_store(
     if s.messages.len() != before {
         // Vô hiệu các chỉ số `usize` phụ thuộc vị trí trong `s.messages` (như nhánh WS `delete`).
         s.selected_msgs.clear();
+        clear_select_drag_state(s);
         s.forward_for = None;
         s.hovered_msg_idx = None;
         s.msg_menu = None;
@@ -2341,11 +2343,24 @@ pub fn load_older(store: Entity<AppStore>, cx: &mut App) {
                 }
                 Ok(Ok(list)) => {
                     let count = list.len();
+                    let old_len = s.messages.len();
                     let mut merged = s.messages.clone();
                     merged.extend(list);
                     dedupe_messages(&mut merged);
                     merged.sort_by_key(|m| m.ts);
                     s.has_older = count >= api::OLDER_PAGE_LIMIT;
+                    // Tịnh tiến chỉ số chọn khi chèn tin cũ lên đầu (#199):
+                    // `delta` = số tin mới thực tế ở đầu sau khử trùng/sắp xếp.
+                    if s.select_mode {
+                        let delta = merged.len().saturating_sub(old_len);
+                        if delta > 0 {
+                            shift_selection_indices(&mut s.selected_msgs, delta);
+                            shift_selection_indices(&mut s.select_drag_base, delta);
+                            if let Some(anchor) = s.select_anchor {
+                                s.select_anchor = Some(anchor + delta);
+                            }
+                        }
+                    }
                     s.messages = merged;
                 }
                 Ok(Err(e)) => s.show_toast(e, true, cx),
@@ -4520,11 +4535,74 @@ pub fn star_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     .detach();
 }
 
+/// Tính tập chọn mới khi Shift+Click / kéo chọn từ `anchor` tới `target`
+/// (#199): dải `lo..=hi` (cả hai chiều, clamp `< max_len`), hợp vào `base`
+/// khi `mode_add`, ngược lại trừ khỏi `base`. Không có giới hạn 50 tin.
+pub(crate) fn apply_range_selection(
+    base: &[usize],
+    anchor: usize,
+    target: usize,
+    mode_add: bool,
+    max_len: usize,
+) -> Vec<usize> {
+    if max_len == 0 {
+        return Vec::new();
+    }
+    let lo = anchor.min(target).min(max_len - 1);
+    let hi = anchor.max(target).min(max_len - 1);
+    let mut out: Vec<usize> = base.iter().copied().filter(|&i| i < max_len).collect();
+    if mode_add {
+        out.extend(lo..=hi);
+    } else {
+        out.retain(|&i| i < lo || i > hi);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Tịnh tiến mọi chỉ số chọn thêm `delta` khi `load_older` chèn `delta` tin
+/// cũ lên đầu `s.messages` (#199) để chọn >100 tin xuyên trang không lệch.
+pub(crate) fn shift_selection_indices(indices: &mut Vec<usize>, delta: usize) {
+    for i in indices.iter_mut() {
+        *i += delta;
+    }
+}
+
+/// Dọn sạch toàn bộ trạng thái kéo chọn phụ trợ (#199).
+fn clear_select_drag_state(s: &mut AppStore) {
+    s.select_anchor = None;
+    s.select_drag_active = false;
+    s.select_drag_mode_add = true;
+    s.select_drag_base.clear();
+}
+
+/// Mở rộng `[lo..=hi]` bao trọn media run chứa `anchor` và `idx` (#199).
+fn expanded_range_bounds(s: &AppStore, anchor: usize, idx: usize) -> (usize, usize) {
+    let is_group = s.active_thread().is_some_and(|t| t.group);
+    let anchor_run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, anchor);
+    let idx_run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
+    let lo = anchor_run
+        .iter()
+        .min()
+        .copied()
+        .unwrap_or(anchor)
+        .min(idx_run.iter().min().copied().unwrap_or(idx));
+    let hi = anchor_run
+        .iter()
+        .max()
+        .copied()
+        .unwrap_or(anchor)
+        .max(idx_run.iter().max().copied().unwrap_or(idx));
+    (lo, hi)
+}
+
 pub fn enter_select_mode(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     store.update(cx, |s, cx| {
         s.msg_menu = None;
         s.menu_more = false;
         s.select_mode = true;
+        s.select_anchor = Some(idx);
         let is_group = s.active_thread().is_some_and(|t| t.group);
         let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
         for i in run {
@@ -4539,6 +4617,7 @@ pub fn enter_select_mode(store: Entity<AppStore>, idx: usize, cx: &mut App) {
 
 pub fn toggle_select_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     store.update(cx, |s, cx| {
+        s.select_anchor = Some(idx);
         let is_group = s.active_thread().is_some_and(|t| t.group);
         let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
         let all_selected = !run.is_empty() && run.iter().all(|i| s.selected_msgs.contains(i));
@@ -4560,6 +4639,114 @@ pub fn exit_select_mode(store: Entity<AppStore>, cx: &mut App) {
     store.update(cx, |s, cx| {
         s.select_mode = false;
         s.selected_msgs.clear();
+        clear_select_drag_state(s);
+        cx.notify();
+    });
+}
+
+/// Ctrl/Cmd+Click (#199): bật `select_mode` nếu chưa bật rồi toggle run tại
+/// `idx` và đặt mốc chọn (`toggle_select_msg` cập nhật `select_anchor`).
+pub fn ctrl_toggle_select_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        s.select_mode = true;
+        cx.notify();
+    });
+    toggle_select_msg(store, idx, cx);
+}
+
+/// Shift+Click (#199): chọn trọn dải từ `select_anchor` tới `idx` (mở rộng
+/// media run hai đầu, không giới hạn 50 tin); chưa có anchor thì chọn `idx`.
+pub fn shift_select_msg_range(store: Entity<AppStore>, idx: usize, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        s.select_mode = true;
+        let max_len = s.messages.len();
+        if max_len == 0 {
+            cx.notify();
+            return;
+        }
+        let idx = idx.min(max_len - 1);
+        match s.select_anchor.filter(|a| *a < max_len) {
+            Some(anchor) => {
+                let (lo, hi) = expanded_range_bounds(s, anchor, idx);
+                let base = s.selected_msgs.clone();
+                s.selected_msgs = apply_range_selection(&base, lo, hi, true, max_len);
+            }
+            None => {
+                let is_group = s.active_thread().is_some_and(|t| t.group);
+                let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
+                for i in run {
+                    if !s.selected_msgs.contains(&i) {
+                        s.selected_msgs.push(i);
+                    }
+                }
+                s.selected_msgs.sort_unstable();
+                s.select_anchor = Some(idx);
+            }
+        }
+        cx.notify();
+    });
+}
+
+/// Bắt đầu kéo chọn (#199): ghi mốc + tập nền, chọn chế độ thêm/bỏ theo
+/// trạng thái hiện tại của `idx`, rồi áp dụng luôn cho `idx`.
+pub fn begin_drag_select_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        let max_len = s.messages.len();
+        if max_len == 0 {
+            return;
+        }
+        let idx = idx.min(max_len - 1);
+        s.select_mode = true;
+        let is_group = s.active_thread().is_some_and(|t| t.group);
+        let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
+        let is_selected_at_idx = s.selected_msgs.contains(&idx);
+        s.select_drag_base = s.selected_msgs.clone();
+        s.select_drag_mode_add = !is_selected_at_idx;
+        s.select_anchor = Some(idx);
+        s.select_drag_active = true;
+        if s.select_drag_mode_add {
+            for i in run {
+                if !s.selected_msgs.contains(&i) {
+                    s.selected_msgs.push(i);
+                }
+            }
+            s.selected_msgs.sort_unstable();
+        } else {
+            s.selected_msgs.retain(|i| !run.contains(i));
+        }
+        cx.notify();
+    });
+}
+
+/// Kéo chuột qua hàng tin khác khi đang kéo chọn (#199): tính lại tập chọn
+/// từ nền `select_drag_base` + dải `anchor..=idx` (mở rộng media run).
+pub fn extend_drag_select_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        if !s.select_mode || !s.select_drag_active {
+            return;
+        }
+        let max_len = s.messages.len();
+        if max_len == 0 {
+            return;
+        }
+        let Some(anchor) = s.select_anchor else {
+            return;
+        };
+        let idx = idx.min(max_len - 1);
+        let anchor = anchor.min(max_len - 1);
+        let (lo, hi) = expanded_range_bounds(s, anchor, idx);
+        let base = s.select_drag_base.clone();
+        let mode_add = s.select_drag_mode_add;
+        s.selected_msgs = apply_range_selection(&base, lo, hi, mode_add, max_len);
+        cx.notify();
+    });
+}
+
+/// Kết thúc kéo chọn (#199): tắt cờ kéo và dọn tập nền.
+pub fn end_drag_select_msg(store: Entity<AppStore>, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        s.select_drag_active = false;
+        s.select_drag_base.clear();
         cx.notify();
     });
 }
@@ -4659,10 +4846,15 @@ pub fn forward_batch_now(
         let (ok_count, last_err) = spawn_bg(async move {
             let mut last_err: Option<String> = None;
             let mut ok_count = 0usize;
-            for (payload, msg_type) in &items {
+            let total = items.len();
+            for (i, (payload, msg_type)) in items.iter().enumerate() {
                 match api::forward_many(&tid, &targets_bg, payload, msg_type).await {
                     Ok(()) => ok_count += 1,
                     Err(e) => last_err = Some(e),
+                }
+                // Giãn nhẹ khi lô lớn (>20 tin, không giới hạn 50) tránh rate-limit.
+                if total > 20 && (i + 1) % 10 == 0 && i + 1 < total {
+                    tokio::time::sleep(Duration::from_millis(35)).await;
                 }
             }
             if ok_count > 0 && !companion_note.is_empty() {
@@ -4687,6 +4879,7 @@ pub fn forward_batch_now(
                 s.forward_search.clear();
                 s.select_mode = false;
                 s.selected_msgs.clear();
+                clear_select_drag_state(s);
                 let lang = s.lang();
                 let text = if lang.is_en() {
                     format!(
@@ -4750,6 +4943,7 @@ pub fn recall_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
         }
         s.select_mode = false;
         s.selected_msgs.clear();
+        clear_select_drag_state(s);
         cx.notify();
         Some((s.session_gen, tid, targets))
     });
@@ -4760,9 +4954,13 @@ pub fn recall_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
         let tid_bg = tid.clone();
         let ok = spawn_bg(async move {
             let mut ok = 0usize;
-            for (mid, cid) in targets {
+            let total = targets.len();
+            for (i, (mid, cid)) in targets.into_iter().enumerate() {
                 if api::recall(&tid_bg, &mid, &cid).await.is_ok() {
                     ok += 1;
+                }
+                if total > 20 && (i + 1) % 10 == 0 && i + 1 < total {
+                    tokio::time::sleep(Duration::from_millis(35)).await;
                 }
             }
             ok
@@ -4808,6 +5006,7 @@ pub fn delete_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
         }
         s.select_mode = false;
         s.selected_msgs.clear();
+        clear_select_drag_state(s);
         cx.notify();
         Some((s.session_gen, tid, targets))
     });
@@ -4820,10 +5019,13 @@ pub fn delete_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
         let (succeeded, last_err) = spawn_bg(async move {
             let mut succeeded: Vec<(String, String)> = Vec::new();
             let mut last_err: Option<String> = None;
-            for (mid, cid, owner) in targets {
+            for (i, (mid, cid, owner)) in targets.into_iter().enumerate() {
                 match api::delete_for_me(&tid_bg, &mid, &cid, &owner).await {
                     Ok(()) => succeeded.push((mid, cid)),
                     Err(e) => last_err = Some(e),
+                }
+                if total > 20 && (i + 1) % 10 == 0 && i + 1 < total {
+                    tokio::time::sleep(Duration::from_millis(35)).await;
                 }
             }
             (succeeded, last_err)
@@ -8349,6 +8551,59 @@ mod pending_text_tests {
         assert_eq!(retry, original);
         assert!(failed.pending && !failed.failed);
         assert!(begin_retry(&mut failed, "g1", 7).is_none());
+    }
+}
+
+#[cfg(test)]
+mod multi_select_range_tests {
+    use super::*;
+
+    #[test]
+    fn range_selection_down_exceeds_fifty_without_cap() {
+        // Kéo xuống 5..=125 -> 121 tin, chứng minh không bị chặn ở 50 (#199).
+        let picked = apply_range_selection(&[], 5, 125, true, 200);
+        assert_eq!(picked.len(), 121);
+        assert_eq!(picked.first(), Some(&5));
+        assert_eq!(picked.last(), Some(&125));
+    }
+
+    #[test]
+    fn range_selection_upwards_matches_downwards() {
+        // Kéo ngược lên 125..=5 cho cùng tập 121 tin.
+        let picked = apply_range_selection(&[], 125, 5, true, 200);
+        assert_eq!(picked.len(), 121);
+        assert_eq!(picked.first(), Some(&5));
+        assert_eq!(picked.last(), Some(&125));
+    }
+
+    #[test]
+    fn range_selection_add_mode_unions_ctrl_clicked_base() {
+        // Nền đã chọn bằng Ctrl+Click (3, 90) + quét thêm 5..=7.
+        let picked = apply_range_selection(&[3, 90], 5, 7, true, 200);
+        assert_eq!(picked, vec![3, 5, 6, 7, 90]);
+    }
+
+    #[test]
+    fn range_selection_remove_mode_subtracts_range() {
+        // Bỏ chọn dải 6..=8 khỏi tập nền.
+        let picked = apply_range_selection(&[3, 6, 7, 8, 90], 6, 8, false, 200);
+        assert_eq!(picked, vec![3, 90]);
+    }
+
+    #[test]
+    fn range_selection_clamps_to_max_len() {
+        let picked = apply_range_selection(&[199, 250], 190, 500, true, 200);
+        assert_eq!(picked.first(), Some(&190));
+        assert_eq!(picked.last(), Some(&199));
+        assert!(picked.iter().all(|&i| i < 200));
+    }
+
+    #[test]
+    fn shift_selection_indices_moves_all_by_delta_on_load_older() {
+        // load_older chèn thêm 50 tin cũ lên đầu: chỉ số phải tịnh tiến +50.
+        let mut indices = vec![0, 3, 121];
+        shift_selection_indices(&mut indices, 50);
+        assert_eq!(indices, vec![50, 53, 171]);
     }
 }
 

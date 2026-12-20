@@ -18,7 +18,7 @@ use std::time::Duration;
 use gpui::prelude::*;
 use crate::ui::zoom::{logical, px};
 use gpui::{
-    AnimationExt as _, AnyElement, App, Context, ElementId, Entity, ExternalPaths,
+    AnimationExt as _, AnyElement, App, AsyncApp, Context, ElementId, Entity, ExternalPaths,
     FollowMode, FontWeight, ImageSource, ListAlignment, ListOffset, ListScrollEvent, ListState,
     MouseButton, ObjectFit, Render, SharedString, Subscription, Window, canvas, div, img, list,
 };
@@ -98,6 +98,11 @@ pub struct ChatPaneView {
     /// Chiều cao thực tế của thanh đáy (Composer / Multi-select bar) đo được ở frame gần nhất
     /// để `stream_stage` trượt chìm mượt vào sau chatbox và `BottomPad` / FAB / Picker tự căn theo.
     composer_height: Rc<Cell<f32>>,
+    /// Trạng thái tự cuộn khi kéo chọn gần mép danh sách (#199): hướng cuộn
+    /// (-1 lên / 0 không / +1 xuống), tung độ chuột (logical px) và cờ vòng lặp.
+    select_edge_dir: Rc<Cell<i32>>,
+    select_cursor_y: Rc<Cell<f32>>,
+    select_autoscroll_running: Rc<Cell<bool>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -313,6 +318,9 @@ impl ChatPaneView {
             last_scroll_sig: None,
             last_scroll_seq: 0,
             composer_height: Rc::new(Cell::new(102.0)),
+            select_edge_dir: Rc::new(Cell::new(0)),
+            select_cursor_y: Rc::new(Cell::new(f32::INFINITY)),
+            select_autoscroll_running: Rc::new(Cell::new(false)),
             _subscriptions: subscriptions,
         }
     }
@@ -695,6 +703,7 @@ impl ChatPaneView {
         let overlay_bottom_offset = (composer_h - bottom_clip_inset).max(0.0);
 
         let entries_rc = self.cached_entries.clone();
+        let entries_drag = entries_rc.clone();
         let store_item = self.store.clone();
         let bottom_pad_h = overlay_bottom_offset + 12.0;
         let msg_list = list(self.list_state.clone(), move |ix, window, cx| {
@@ -861,6 +870,19 @@ impl ChatPaneView {
             });
 
         let st_wheel = self.store.clone();
+        // Kéo chọn tin nhắn (#199): thả chuột (trong/ngoài vùng) thì kết thúc
+        // kéo; di chuyển sát mép trên/dưới khi đang kéo thì tự cuộn mượt.
+        let st_drag_up = self.store.clone();
+        let edge_dir_up = self.select_edge_dir.clone();
+        let st_drag_up_out = self.store.clone();
+        let edge_dir_up_out = self.select_edge_dir.clone();
+        let st_drag_move = self.store.clone();
+        let edge_dir_move_out = self.select_edge_dir.clone();
+        let list_state_move = self.list_state.clone();
+        let edge_dir_move = self.select_edge_dir.clone();
+        let cursor_y_move = self.select_cursor_y.clone();
+        let autoscroll_running_move = self.select_autoscroll_running.clone();
+        let entries_move = entries_drag.clone();
         let mut stream_stage = div()
             .id("chat-stream-stage")
             .absolute()
@@ -871,6 +893,104 @@ impl ChatPaneView {
             .overflow_hidden()
             .on_scroll(move |_, _, cx| {
                 crate::ui::bubbles::clear_msg_hover(&st_wheel, cx);
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                edge_dir_up.set(0);
+                if st_drag_up.read(cx).select_drag_active {
+                    chat_actions::end_drag_select_msg(st_drag_up.clone(), cx);
+                }
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                edge_dir_up_out.set(0);
+                if st_drag_up_out.read(cx).select_drag_active {
+                    chat_actions::end_drag_select_msg(st_drag_up_out.clone(), cx);
+                }
+            })
+            .on_mouse_exit(move |_, _, _cx| {
+                edge_dir_move_out.set(0);
+            })
+            .on_mouse_move(move |ev, _, cx| {
+                if ev.pressed_button != Some(MouseButton::Left)
+                    || !st_drag_move.read(cx).select_drag_active
+                {
+                    edge_dir_move.set(0);
+                    return;
+                }
+                let bounds = list_state_move.viewport_bounds();
+                let top = logical(bounds.top());
+                let bottom = logical(bounds.bottom());
+                if bottom <= top {
+                    return;
+                }
+                let y = logical(ev.position.y);
+                cursor_y_move.set(y);
+                let dir = if y - top <= 56.0 {
+                    -1
+                } else if bottom - y <= 56.0 {
+                    1
+                } else {
+                    0
+                };
+                edge_dir_move.set(dir);
+                if dir == 0 || autoscroll_running_move.get() {
+                    return;
+                }
+                autoscroll_running_move.set(true);
+                let store_loop = st_drag_move.clone();
+                let list_state_loop = list_state_move.clone();
+                let edge_dir_loop = edge_dir_move.clone();
+                let cursor_y_loop = cursor_y_move.clone();
+                let running_loop = autoscroll_running_move.clone();
+                let entries_loop = entries_move.clone();
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                        let still_drag = cx.update(|cx| {
+                            store_loop.read(cx).select_drag_active
+                        });
+                        let dir = edge_dir_loop.get();
+                        if !still_drag || dir == 0 {
+                            if !still_drag {
+                                edge_dir_loop.set(0);
+                            }
+                            break;
+                        }
+                        if list_state_loop.item_count() != entries_loop.len() {
+                            break;
+                        }
+                        if list_state_loop.is_following_tail() && dir > 0 {
+                            break;
+                        }
+                        list_state_loop.scroll_by(px(dir as f32 * 28.0));
+                        // Mở rộng chọn tới hàng tin vừa trôi dưới con trỏ.
+                        let cy = cursor_y_loop.get();
+                        let top_ix = list_state_loop.logical_scroll_top().item_ix;
+                        let count = list_state_loop.item_count();
+                        let mut hit_idx: Option<usize> = None;
+                        for ix in top_ix..(top_ix + 40).min(count) {
+                            if let Some(b) = list_state_loop.bounds_for_item(ix) {
+                                if logical(b.top()) <= cy && cy <= logical(b.bottom()) {
+                                    if let Some(ChatListEntry::Row(Row::Msg { idx, .. })) =
+                                        entries_loop.get(ix)
+                                    {
+                                        hit_idx = Some(*idx);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(hit) = hit_idx {
+                            let st = store_loop.clone();
+                            cx.update(|cx| {
+                                chat_actions::extend_drag_select_msg(st, hit, cx);
+                            });
+                        }
+                    }
+                    running_loop.set(false);
+                })
+                .detach();
             })
             .child(msg_list)
             .child(
