@@ -295,8 +295,12 @@ impl ScreenshotEditorView {
             },
         ));
         self.text_input = Some(input.clone());
-        let fh = input.focus_handle(cx);
-        window.focus(&fh, cx);
+        // Defer focus tới sau khi Textarea được mount vào cây GPUI (giống composer/chat)
+        // để tránh mất focus khi vừa mở ô nhập inline trên bong bóng/chữ.
+        let input_focus = input.clone();
+        cx.defer_in(window, move |_, window, cx| {
+            input_focus.update(cx, |inp, cx| inp.focus(window, cx));
+        });
         cx.notify();
     }
 
@@ -688,9 +692,9 @@ impl ScreenshotEditorView {
         window.remove_window();
     }
 
-    /// Xuất ảnh đã rasterize rồi đóng phiên theo `action`.
+    /// Đóng ngay cửa sổ phủ toàn màn hình rồi xuất ảnh đã rasterize ở nền
+    /// theo `action` (tránh giữ bề mặt fullscreen trên Wayland trong lúc xuất/lưu).
     pub fn finish_action(&mut self, action: FinishAction, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = window;
         if self.finished || self.finishing {
             return;
         }
@@ -699,11 +703,17 @@ impl ScreenshotEditorView {
         }
         self.finishing = true;
         self.finished = true;
+        self.ocr_popup.close();
+        self.ocr_seq = self.ocr_seq.wrapping_add(1);
+        self.state.ocr_busy = false;
+        self.state.editing_text_id = None;
+        self.text_input = None;
+        self.text_sub = None;
         if let Some(img) = self.bg_image.take() {
-            media_cache::queue_drop_image(img);
+            let _ = window.drop_image(img);
         }
         for (_, (_, img)) in self.blur_cache.drain() {
-            media_cache::queue_drop_image(img);
+            let _ = window.drop_image(img);
         }
         let crop = self.state.selection.unwrap_or(CropRect {
             x: 0.0,
@@ -715,7 +725,10 @@ impl ScreenshotEditorView {
         let screen = self.session.screen.clone();
         let scale = screen.scale_factor.max(1.0);
         let store = self.store.clone();
-        cx.notify();
+        // Gỡ cửa sổ fullscreen và khôi phục Zalux (nếu ẩn) ngay lập tức trước
+        // khi chạy rasterize/hộp thoại lưu ở nền.
+        crate::app::screenshot_actions::close_screenshot_session(store.clone(), cx);
+        window.remove_window();
         cx.spawn(async move |_weak, cx| {
             let raster = crate::app::spawn_bg(async move {
                 tokio::task::spawn_blocking(move || {
@@ -729,65 +742,62 @@ impl ScreenshotEditorView {
                 .await
             })
             .await;
-            cx.update(|cx| {
-                match raster {
-                    Ok(Ok(img)) => match action {
-                        FinishAction::Save => {
-                            crate::app::screenshot_actions::save_screenshot_png(
-                                store.clone(),
-                                img,
-                                cx,
-                            );
-                        }
-                        FinishAction::Copy => {
-                            crate::app::screenshot_actions::copy_screenshot_to_clipboard(
-                                store.clone(),
-                                img,
-                                cx,
-                            );
-                        }
-                        FinishAction::Attach => {
-                            crate::app::screenshot_actions::complete_screenshot_send_or_attach(
-                                store.clone(),
-                                img,
-                                false,
-                                cx,
-                            );
-                        }
-                        FinishAction::Send => {
-                            crate::app::screenshot_actions::complete_screenshot_send_or_attach(
-                                store.clone(),
-                                img,
-                                true,
-                                cx,
-                            );
-                        }
-                    },
-                    Ok(Err(join_err)) => {
-                        let lang = store.read(cx).lang();
-                        store.update(cx, |s, cx| {
-                            s.show_toast(
-                                t(lang, "Không xuất được ảnh chụp.", "Could not export screenshot.")
-                                    .to_string(),
-                                true,
-                                cx,
-                            );
-                        });
-                        let _ = join_err;
+            cx.update(|cx| match raster {
+                Ok(Ok(img)) => match action {
+                    FinishAction::Save => {
+                        crate::app::screenshot_actions::save_screenshot_png(
+                            store.clone(),
+                            img,
+                            cx,
+                        );
                     }
-                    Err(_) => {
-                        let lang = store.read(cx).lang();
-                        store.update(cx, |s, cx| {
-                            s.show_toast(
-                                t(lang, "Tác vụ xuất ảnh bị huỷ.", "Screenshot export was cancelled.")
-                                    .to_string(),
-                                true,
-                                cx,
-                            );
-                        });
+                    FinishAction::Copy => {
+                        crate::app::screenshot_actions::copy_screenshot_to_clipboard(
+                            store.clone(),
+                            img,
+                            cx,
+                        );
                     }
+                    FinishAction::Attach => {
+                        crate::app::screenshot_actions::complete_screenshot_send_or_attach(
+                            store.clone(),
+                            img,
+                            false,
+                            cx,
+                        );
+                    }
+                    FinishAction::Send => {
+                        crate::app::screenshot_actions::complete_screenshot_send_or_attach(
+                            store.clone(),
+                            img,
+                            true,
+                            cx,
+                        );
+                    }
+                },
+                Ok(Err(join_err)) => {
+                    let lang = store.read(cx).lang();
+                    store.update(cx, |s, cx| {
+                        s.show_toast(
+                            t(lang, "Không xuất được ảnh chụp.", "Could not export screenshot.")
+                                .to_string(),
+                            true,
+                            cx,
+                        );
+                    });
+                    let _ = join_err;
                 }
-                crate::app::screenshot_actions::close_screenshot_session(store.clone(), cx);
+                Err(_) => {
+                    let lang = store.read(cx).lang();
+                    store.update(cx, |s, cx| {
+                        s.show_toast(
+                            t(lang, "Tác vụ xuất ảnh bị huỷ.", "Screenshot export was cancelled.")
+                                .to_string(),
+                            true,
+                            cx,
+                        );
+                    });
+                }
             });
         })
         .detach();
