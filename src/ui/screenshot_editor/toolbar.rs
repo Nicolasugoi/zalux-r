@@ -15,13 +15,15 @@ use gpui::{
     ParentElement, StatefulInteractiveElement as _, Styled, Window, div,
 };
 use gpui_component::tooltip::Tooltip;
+use std::rc::Rc;
 
 use crate::app::screenshot_raster::{AnnotationKind, BubbleStyle, BlurMode, DrawTool};
 use crate::i18n::{Lang, t};
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::screenshot_editor::FinishAction;
 use crate::ui::screenshot_editor::ScreenshotEditorView;
-use crate::ui::screenshot_editor::state::{EditorState, PRESET_COLORS, SIZE_LEVEL_NAMES};
+use crate::ui::screenshot_editor::state::{EditorState, PRESET_COLORS};
+use crate::ui::stepped_slider::{CompactSteppedSlider, Scale};
 use crate::ui::theme::{Palette, hex};
 use crate::ui::zoom::px;
 
@@ -282,6 +284,31 @@ fn chip(
         .into_any_element()
 }
 
+/// Tooltip của slider cỡ nét vẽ: bề dày nét theo từng nấc.
+fn fmt_stroke_step(v: i16, _lang: Lang) -> String {
+    ["2.5px", "4px", "7px", "11px"][v.clamp(0, 3) as usize].to_string()
+}
+
+/// Tooltip của slider cỡ chữ/bong bóng: cỡ chữ theo từng nấc.
+fn fmt_font_step(v: i16, _lang: Lang) -> String {
+    ["16px", "21px", "28px", "36px"][v.clamp(0, 3) as usize].to_string()
+}
+
+/// Tooltip của slider cỡ tem số: bán kính tem theo từng nấc.
+fn fmt_step_step(v: i16, _lang: Lang) -> String {
+    ["13px", "16px", "21px", "26px"][v.clamp(0, 3) as usize].to_string()
+}
+
+/// Tooltip của slider mức mờ khi che: Nhẹ / Vừa / Mạnh.
+fn fmt_blur_strength(v: i16, lang: Lang) -> String {
+    match v.clamp(0, 2) {
+        0 => t(lang, "Nhẹ", "Light"),
+        1 => t(lang, "Vừa", "Medium"),
+        _ => t(lang, "Mạnh", "Strong"),
+    }
+    .to_string()
+}
+
 /// Hàng thuộc tính phụ: 8 màu + 4 cỡ + tuỳ chọn theo ngữ cảnh.
 fn attr_row(
     view: &Entity<ScreenshotEditorView>,
@@ -308,6 +335,8 @@ fn attr_row(
         || (selected_kind.is_none() && state.tool == DrawTool::StepNumber);
     let is_bubble_ctx = matches!(selected_kind, Some(AnnotationKind::SpeechBubble { .. }))
         || (selected_kind.is_none() && state.tool == DrawTool::SpeechBubble);
+    let is_text_ctx = matches!(selected_kind, Some(AnnotationKind::Text { .. }))
+        || (selected_kind.is_none() && state.tool == DrawTool::Text);
 
     // Blur không dùng màu/cỡ nét: chỉ hiện Mosaic/Làm mờ + mức độ, siêu gọn.
     if is_blur_ctx {
@@ -332,24 +361,28 @@ fn attr_row(
             move |_w, cx| v.update(cx, |this, cx| this.set_blur_mode(BlurMode::BoxBlur, cx)),
         ));
         row = row.child(vert_sep(pal));
-        for (idx, (label_vi, label_en)) in [
-            ("Nhẹ", "Light"),
-            ("Vừa", "Medium"),
-            ("Mạnh", "Strong"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let v = view.clone();
-            let strength = idx as u8;
-            row = row.child(chip(
-                ("editor-blur-strength", idx),
-                t(lang, label_vi, label_en).to_string(),
-                cur_strength == strength,
-                pal,
-                move |_w, cx| v.update(cx, |this, cx| this.set_blur_strength(strength, cx)),
-            ));
-        }
+        let v = view.clone();
+        row = row.child(
+            div()
+                .w(px(108.0))
+                .flex_shrink_0()
+                .child(CompactSteppedSlider {
+                    id: "editor-blur-strength-slider".into(),
+                    scale: Scale::Progressive,
+                    steps: &[0, 1, 2],
+                    value: cur_strength.min(2) as i16,
+                    default: 1,
+                    format: fmt_blur_strength,
+                    on_change: Rc::new(move |val, cx| {
+                        v.update(cx, |this, cx| {
+                            this.set_blur_strength(val.clamp(0, 2) as u8, cx)
+                        })
+                    }),
+                    disabled: false,
+                    pal,
+                    lang,
+                }),
+        );
         return row.into_any_element();
     }
 
@@ -375,20 +408,37 @@ fn attr_row(
 
     row = row.child(vert_sep(pal));
 
-    for (level, name) in SIZE_LEVEL_NAMES.iter().enumerate() {
-        let active = state.size_level as usize == level;
-        let v = view.clone();
-        let lvl = level as u8;
-        row = row.child(chip(
-            ("editor-size", level),
-            name.to_string(),
-            active,
-            pal,
-            move |_window, cx| {
-                v.update(cx, |this, cx| this.set_size_level(lvl, cx));
-            },
-        ));
-    }
+    // Slider cỡ dùng chung (compact 116px): tooltip theo ngữ cảnh — chữ/
+    // bong bóng đọc cỡ chữ, tem đọc bán kính tem, còn lại đọc bề dày nét.
+    let size_format: fn(i16, Lang) -> String = if is_bubble_ctx || is_text_ctx {
+        fmt_font_step
+    } else if is_step_ctx {
+        fmt_step_step
+    } else {
+        fmt_stroke_step
+    };
+    let v = view.clone();
+    row = row.child(
+        div()
+            .w(px(116.0))
+            .flex_shrink_0()
+            .child(CompactSteppedSlider {
+                id: "editor-size-slider".into(),
+                scale: Scale::Progressive,
+                steps: &[0, 1, 2, 3],
+                value: state.size_level.min(3) as i16,
+                default: 1,
+                format: size_format,
+                on_change: Rc::new(move |val, cx| {
+                    v.update(cx, |this, cx| {
+                        this.set_size_level(val.clamp(0, 3) as u8, cx)
+                    })
+                }),
+                disabled: false,
+                pal,
+                lang,
+            }),
+    );
 
     if is_step_ctx {
         row = row.child(vert_sep(pal));

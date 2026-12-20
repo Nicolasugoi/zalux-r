@@ -388,15 +388,6 @@ fn fill_triangle(img: &mut image::RgbaImage, a: (f32, f32), b: (f32, f32), c: (f
     }
 }
 
-/// Khoảng cách dấu tới hình chữ nhật bo góc (âm khi nằm trong).
-fn rounded_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
-    let qx = (px - cx).abs() - (hw - r);
-    let qy = (py - cy).abs() - (hh - r);
-    let ax = qx.max(0.0);
-    let ay = qy.max(0.0);
-    (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - r
-}
-
 // ---------------------------------------------------------------------------
 // Font nhúng (OnceLock) + vẽ chữ bằng ab_glyph
 // ---------------------------------------------------------------------------
@@ -828,7 +819,344 @@ fn draw_arrow(
     fill_triangle(img, b, p1, p2, rgb, 1.0);
 }
 
-/// Vẽ thân bong bóng bo góc + viền + đuôi tam giác; trả hộp đã mở rộng theo chữ.
+#[inline]
+fn push_contour_point(pts: &mut Vec<(f32, f32)>, p: (f32, f32)) {
+    if pts
+        .last()
+        .is_some_and(|q| (q.0 - p.0).abs() < 1e-4 && (q.1 - p.1).abs() < 1e-4)
+    {
+        return;
+    }
+    pts.push(p);
+}
+
+/// Cung góc bo theo chiều kim đồng hồ trên hệ toạ độ ảnh (trục Y hướng
+/// xuống): điểm đầu đã có trong `pts`, chỉ thêm các điểm mẫu phía sau.
+fn push_corner_arc(
+    pts: &mut Vec<(f32, f32)>,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    start_deg: f32,
+    end_deg: f32,
+) {
+    for i in 1..=10u16 {
+        let a = (start_deg + (end_deg - start_deg) * f32::from(i) / 10.0).to_radians();
+        push_contour_point(pts, (cx + a.cos() * r, cy + a.sin() * r));
+    }
+}
+
+fn push_quad_bezier(
+    pts: &mut Vec<(f32, f32)>,
+    p0: (f32, f32),
+    ctrl: (f32, f32),
+    p1: (f32, f32),
+) {
+    for i in 1..=6u16 {
+        let t = f32::from(i) / 6.0;
+        let mt = 1.0 - t;
+        push_contour_point(
+            pts,
+            (
+                mt * mt * p0.0 + 2.0 * mt * t * ctrl.0 + t * t * p1.0,
+                mt * mt * p0.1 + 2.0 * mt * t * ctrl.1 + t * t * p1.1,
+            ),
+        );
+    }
+}
+
+/// Chèn đoạn đuôi liền mạch vào đường bao tại một cạnh: fillet quadratic
+/// Bezier ở hai chân đuôi (kẹp không lấn vào góc bo), hai cạnh đuôi và
+/// đầu đuôi bo tròn nhẹ. `dir` là hướng đi dọc cạnh theo chiều kim đồng hồ.
+#[allow(clippy::too_many_arguments)]
+fn push_tail_detour(
+    pts: &mut Vec<(f32, f32)>,
+    seg_start: (f32, f32),
+    seg_end: (f32, f32),
+    p_enter: (f32, f32),
+    p_exit: (f32, f32),
+    dir: (f32, f32),
+    tail: (f32, f32),
+    base_half: f32,
+) {
+    let leg_in = (tail.0 - p_enter.0, tail.1 - p_enter.1);
+    let leg_out = (p_exit.0 - tail.0, p_exit.1 - tail.1);
+    let len_in = leg_in.0.hypot(leg_in.1);
+    let len_out = leg_out.0.hypot(leg_out.1);
+    if len_in < 0.5 || len_out < 0.5 {
+        push_contour_point(pts, p_enter);
+        push_contour_point(pts, tail);
+        push_contour_point(pts, p_exit);
+        return;
+    }
+    let dist_start_enter =
+        (p_enter.0 - seg_start.0) * dir.0 + (p_enter.1 - seg_start.1) * dir.1;
+    let dist_exit_end = (seg_end.0 - p_exit.0) * dir.0 + (seg_end.1 - p_exit.1) * dir.1;
+    let f_raw = base_half * 0.42;
+    let f_enter = f_raw.min(dist_start_enter.max(0.0));
+    let f_exit = f_raw.min(dist_exit_end.max(0.0));
+    let enter_dir = (leg_in.0 / len_in, leg_in.1 / len_in);
+    let exit_dir = (leg_out.0 / len_out, leg_out.1 / len_out);
+
+    let fillet_start = (p_enter.0 - dir.0 * f_enter, p_enter.1 - dir.1 * f_enter);
+    push_contour_point(pts, fillet_start);
+    let leg_fillet_in = (base_half * 0.55).min(len_in * 0.28);
+    let q1 = (
+        p_enter.0 + enter_dir.0 * leg_fillet_in,
+        p_enter.1 + enter_dir.1 * leg_fillet_in,
+    );
+    push_quad_bezier(pts, fillet_start, p_enter, q1);
+
+    let tip_len = 2.0f32.min(len_in * 0.20).min(len_out * 0.20);
+    let tip_in = (tail.0 - enter_dir.0 * tip_len, tail.1 - enter_dir.1 * tip_len);
+    let tip_out = (tail.0 + exit_dir.0 * tip_len, tail.1 + exit_dir.1 * tip_len);
+    push_contour_point(pts, tip_in);
+    push_quad_bezier(pts, tip_in, tail, tip_out);
+
+    let leg_fillet_out = (base_half * 0.55).min(len_out * 0.28);
+    let q2 = (
+        p_exit.0 - exit_dir.0 * leg_fillet_out,
+        p_exit.1 - exit_dir.1 * leg_fillet_out,
+    );
+    push_contour_point(pts, q2);
+    let fillet_end = (p_exit.0 + dir.0 * f_exit, p_exit.1 + dir.1 * f_exit);
+    push_quad_bezier(pts, q2, p_exit, fillet_end);
+    // Phải đi tiếp hết đoạn thẳng tới điểm đầu cung góc kế tiếp để không
+    // bị cắt xéo góc bo khi `fillet_end` còn cách góc một đoạn.
+    push_contour_point(pts, seg_end);
+}
+
+fn rounded_rect_contour(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Vec<(f32, f32)> {
+    let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(48);
+    push_contour_point(&mut pts, (x + r, y));
+    push_contour_point(&mut pts, (x + w - r, y));
+    push_corner_arc(&mut pts, x + w - r, y + r, r, -90.0, 0.0);
+    push_contour_point(&mut pts, (x + w, y + h - r));
+    push_corner_arc(&mut pts, x + w - r, y + h - r, r, 0.0, 90.0);
+    push_contour_point(&mut pts, (x + r, y + h));
+    push_corner_arc(&mut pts, x + r, y + h - r, r, 90.0, 180.0);
+    push_contour_point(&mut pts, (x, y + r));
+    push_corner_arc(&mut pts, x + r, y + r, r, 180.0, 270.0);
+    pts
+}
+
+/// Kế hoạch gắn đuôi trên cạnh đã chọn của thân bong bóng.
+struct TailPlan {
+    p_enter: (f32, f32),
+    p_exit: (f32, f32),
+    dir: (f32, f32),
+    seg_start: (f32, f32),
+    seg_end: (f32, f32),
+    base_half: f32,
+}
+
+/// Đường bao khép kín duy nhất (đi theo chiều kim đồng hồ, không tự cắt)
+/// của bong bóng chú thích: thân chữ nhật bo góc + đuôi gắn liền mạch
+/// trên cạnh gần đầu đuôi nhất. Dùng chung cho rasterizer (SDF từng
+/// pixel) và canvas preview của editor để hai đường vẽ khớp tuyệt đối.
+pub fn speech_bubble_contour(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    tail: (f32, f32),
+    radius: f32,
+) -> Vec<(f32, f32)> {
+    if w <= 0.0 || h <= 0.0 {
+        return Vec::new();
+    }
+    let r_spec = radius.min(w * 0.45).min(h * 0.45).max(2.0);
+    let r = r_spec.min(w * 0.5).min(h * 0.5);
+    // Đuôi chỉ tồn tại khi đầu đuôi nằm ngoài hộp với lề tối thiểu 3px.
+    let tail_outside =
+        tail.0 < x - 3.0 || tail.0 > x + w + 3.0 || tail.1 < y - 3.0 || tail.1 > y + h + 3.0;
+    if !tail_outside {
+        return rounded_rect_contour(x, y, w, h, r);
+    }
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let dx = tail.0 - cx;
+    let dy = tail.1 - cy;
+    let nx = dx.abs() / (w * 0.5).max(1.0);
+    let ny = dy.abs() / (h * 0.5).max(1.0);
+
+    // Kế hoạch gắn đuôi theo hướng đi kim đồng hồ trên cạnh đã chọn.
+    let plan: Option<TailPlan> =
+        if ny >= nx {
+            let min_u = x + r + 2.0;
+            let max_u = x + w - r - 2.0;
+            let span = max_u - min_u;
+            if span < 8.0 {
+                None
+            } else {
+                let base_half = (w * 0.13).clamp(8.0, 16.0).min(span * 0.38);
+                let anchor =
+                    (tail.0 * 0.72 + cx * 0.28).clamp(min_u + base_half, max_u - base_half);
+                let u_lo = anchor - base_half;
+                let u_hi = anchor + base_half;
+                if dy >= 0.0 {
+                    // Dưới: đi từ phải sang trái (u_hi → đuôi → u_lo).
+                    Some(TailPlan {
+                        p_enter: (u_hi, y + h),
+                        p_exit: (u_lo, y + h),
+                        dir: (-1.0, 0.0),
+                        seg_start: (x + w - r, y + h),
+                        seg_end: (x + r, y + h),
+                        base_half,
+                    })
+                } else {
+                    // Trên: đi từ trái sang phải (u_lo → đuôi → u_hi).
+                    Some(TailPlan {
+                        p_enter: (u_lo, y),
+                        p_exit: (u_hi, y),
+                        dir: (1.0, 0.0),
+                        seg_start: (x + r, y),
+                        seg_end: (x + w - r, y),
+                        base_half,
+                    })
+                }
+            }
+        } else {
+            let min_v = y + r + 2.0;
+            let max_v = y + h - r - 2.0;
+            let span = max_v - min_v;
+            if span < 8.0 {
+                None
+            } else {
+                let base_half = (h * 0.20).clamp(7.0, 14.0).min(span * 0.38);
+                let anchor =
+                    (tail.1 * 0.72 + cy * 0.28).clamp(min_v + base_half, max_v - base_half);
+                let v_lo = anchor - base_half;
+                let v_hi = anchor + base_half;
+                if dx >= 0.0 {
+                    // Phải: đi từ trên xuống dưới (v_lo → đuôi → v_hi).
+                    Some(TailPlan {
+                        p_enter: (x + w, v_lo),
+                        p_exit: (x + w, v_hi),
+                        dir: (0.0, 1.0),
+                        seg_start: (x + w, y + r),
+                        seg_end: (x + w, y + h - r),
+                        base_half,
+                    })
+                } else {
+                    // Trái: đi từ dưới lên trên (v_hi → đuôi → v_lo).
+                    Some(TailPlan {
+                        p_enter: (x, v_hi),
+                        p_exit: (x, v_lo),
+                        dir: (0.0, -1.0),
+                        seg_start: (x, y + h - r),
+                        seg_end: (x, y + r),
+                        base_half,
+                    })
+                }
+            }
+        };
+    let Some(TailPlan {
+        p_enter,
+        p_exit,
+        dir,
+        seg_start,
+        seg_end,
+        base_half,
+    }) = plan
+    else {
+        return rounded_rect_contour(x, y, w, h, r);
+    };
+    let on_top = dir.1 == 0.0 && dir.0 > 0.0;
+    let on_right = dir.0 == 0.0 && dir.1 > 0.0;
+    let on_bottom = dir.1 == 0.0 && dir.0 < 0.0;
+
+    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(64);
+    push_contour_point(&mut pts, (x + r, y));
+    if on_top {
+        push_tail_detour(
+            &mut pts, seg_start, seg_end, p_enter, p_exit, dir, tail, base_half,
+        );
+    } else {
+        push_contour_point(&mut pts, (x + w - r, y));
+    }
+    push_corner_arc(&mut pts, x + w - r, y + r, r, -90.0, 0.0);
+    if on_right {
+        push_tail_detour(
+            &mut pts, seg_start, seg_end, p_enter, p_exit, dir, tail, base_half,
+        );
+    } else {
+        push_contour_point(&mut pts, (x + w, y + h - r));
+    }
+    push_corner_arc(&mut pts, x + w - r, y + h - r, r, 0.0, 90.0);
+    if on_bottom {
+        push_tail_detour(
+            &mut pts, seg_start, seg_end, p_enter, p_exit, dir, tail, base_half,
+        );
+    } else {
+        push_contour_point(&mut pts, (x + r, y + h));
+    }
+    push_corner_arc(&mut pts, x + r, y + h - r, r, 90.0, 180.0);
+    if !on_top && !on_right && !on_bottom {
+        push_tail_detour(
+            &mut pts, seg_start, seg_end, p_enter, p_exit, dir, tail, base_half,
+        );
+    } else {
+        push_contour_point(&mut pts, (x, y + r));
+    }
+    push_corner_arc(&mut pts, x + r, y + r, r, 180.0, 270.0);
+    pts
+}
+
+/// Ray-casting even-odd: điểm có nằm trong đa giác khép kín hay không.
+fn point_in_polygon(px: f32, py: f32, polygon: &[(f32, f32)]) -> bool {
+    if polygon.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = polygon.len() - 1;
+    for i in 0..polygon.len() {
+        let (xi, yi) = polygon[i];
+        let (xj, yj) = polygon[j];
+        if (yi > py) != (yj > py)
+            && px < (xj - xi) * (py - yi) / (yj - yi) + xi
+        {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Khoảng cách từ điểm tới các cạnh đa giác (loại đoạn bằng AABB reject
+/// theo khoảng cách tốt nhất hiện tại để raster SDF nhanh).
+fn dist_to_polygon_edges(px: f32, py: f32, polygon: &[(f32, f32)]) -> f32 {
+    if polygon.len() < 2 {
+        return f32::INFINITY;
+    }
+    let mut best = f32::INFINITY;
+    for i in 0..polygon.len() {
+        let a = polygon[i];
+        let b = polygon[(i + 1) % polygon.len()];
+        let dx = if px < a.0.min(b.0) {
+            a.0.min(b.0) - px
+        } else if px > a.0.max(b.0) {
+            px - a.0.max(b.0)
+        } else {
+            0.0
+        };
+        let dy = if py < a.1.min(b.1) {
+            a.1.min(b.1) - py
+        } else if py > a.1.max(b.1) {
+            py - a.1.max(b.1)
+        } else {
+            0.0
+        };
+        if dx * dx + dy * dy >= best * best {
+            continue;
+        }
+        best = best.min(dist_to_segment(px, py, a.0, a.1, b.0, b.1));
+    }
+    best
+}
+
+/// Vẽ thân bong bóng bo góc + viền + đuôi liền mạch theo contour dùng chung.
 #[allow(clippy::too_many_arguments)]
 fn draw_speech_bubble(
     img: &mut image::RgbaImage,
@@ -856,56 +1184,53 @@ fn draw_speech_bubble(
     let border_w = (2.0 * sf).max(1.0);
     let radius = (10.0 * sf).min(w * 0.5).min(h_eff * 0.5);
 
-    // Đuôi: tam giác từ điểm gần nhất trên chu vi thân tới đầu đuôi.
-    let near = (
-        tail.0.clamp(x, x + w),
-        tail.1.clamp(y, y + h_eff),
-    );
-    let tail_outside = tail.0 < x || tail.0 > x + w || tail.1 < y || tail.1 > y + h_eff;
-    let base_half = 14.0 * sf;
-    let (b1, b2) = if tail_outside {
-        // Cạnh gần nhất thắng theo khoảng cách tới 4 cạnh.
-        let d_top = (tail.1 - y).abs();
-        let d_bot = (tail.1 - (y + h_eff)).abs();
-        let d_left = (tail.0 - x).abs();
-        let d_right = (tail.0 - (x + w)).abs();
-        let m = d_top.min(d_bot).min(d_left).min(d_right);
-        if m == d_top {
-            ((near.0 - base_half, y), (near.0 + base_half, y))
-        } else if m == d_bot {
-            ((near.0 - base_half, y + h_eff), (near.0 + base_half, y + h_eff))
-        } else if m == d_left {
-            ((x, near.1 - base_half), (x, near.1 + base_half))
-        } else {
-            ((x + w, near.1 - base_half), (x + w, near.1 + base_half))
-        }
-    } else {
-        (near, near)
-    };
-    if tail_outside {
-        fill_triangle(img, tail, b1, b2, bg, 1.0);
-    }
-
-    // Thân: nền + vành viền theo SDF bo góc.
-    let (cx, cy, hw, hh) = (x + w * 0.5, y + h_eff * 0.5, w * 0.5, h_eff * 0.5);
-    let pad_px = border_w + 2.0;
-    let ix0 = (x - pad_px).floor() as i32;
-    let ix1 = (x + w + pad_px).ceil() as i32;
-    let iy0 = (y - pad_px).floor() as i32;
-    let iy1 = (y + h_eff + pad_px).ceil() as i32;
-    for yy in iy0..=iy1 {
-        for xx in ix0..=ix1 {
-            let d = rounded_rect_sdf(xx as f32 + 0.5, yy as f32 + 0.5, cx, cy, hw, hh, radius);
-            if d <= 0.5 {
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                let col = if d > -border_w { border } else { bg };
-                blend_pixel(img, xx, yy, col, cov);
+    // Thân + đuôi là MỘT đường bao khép kín duy nhất: SDF từng pixel theo
+    // chính contour dùng chung với canvas, nên không còn đường nối/viền
+    // cắt ngang chân đuôi như cách vẽ tam giác rời trước đây.
+    let contour = speech_bubble_contour(x, y, w, h_eff, tail, radius);
+    if contour.len() >= 3 {
+        let pad_px = border_w + 2.0;
+        let min_x = contour.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+        let max_x = contour.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+        let min_y = contour.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+        let max_y = contour.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+        let ix0 = (min_x - pad_px).floor().max(0.0) as i32;
+        let ix1 = (max_x + pad_px)
+            .ceil()
+            .min(img.width().saturating_sub(1) as f32) as i32;
+        let iy0 = (min_y - pad_px).floor().max(0.0) as i32;
+        let iy1 = (max_y + pad_px)
+            .ceil()
+            .min(img.height().saturating_sub(1) as f32) as i32;
+        let (br, bgc, bb) = rgb_parts(bg);
+        let (er, eg, eb) = rgb_parts(border);
+        for yy in iy0..=iy1 {
+            for xx in ix0..=ix1 {
+                let (px, py) = (xx as f32 + 0.5, yy as f32 + 0.5);
+                let dist = dist_to_polygon_edges(px, py, &contour);
+                let sdf = if point_in_polygon(px, py, &contour) {
+                    -dist
+                } else {
+                    dist
+                };
+                if sdf <= 0.5 {
+                    let outer_cov = (0.5 - sdf).clamp(0.0, 1.0);
+                    let border_t = (sdf + border_w + 0.5).clamp(0.0, 1.0);
+                    // Nội suy RGB (nền → viền) rồi blend đúng một lần để
+                    // mép viền sắc nét, không mờ đúp alpha.
+                    let mr = (f32::from(br) + (f32::from(er) - f32::from(br)) * border_t)
+                        .round()
+                        .clamp(0.0, 255.0) as u32;
+                    let mg = (f32::from(bgc) + (f32::from(eg) - f32::from(bgc)) * border_t)
+                        .round()
+                        .clamp(0.0, 255.0) as u32;
+                    let mb = (f32::from(bb) + (f32::from(eb) - f32::from(bb)) * border_t)
+                        .round()
+                        .clamp(0.0, 255.0) as u32;
+                    blend_pixel(img, xx, yy, (mr << 16) | (mg << 8) | mb, outer_cov);
+                }
             }
         }
-    }
-    if tail_outside {
-        draw_segment(img, tail, b1, border_w, border, 1.0);
-        draw_segment(img, tail, b2, border_w, border, 1.0);
     }
 
     // Chữ căn gọn trong thân.
@@ -1378,5 +1703,152 @@ mod tests {
         // Đuôi tem 12 nối ra ngoài: pixel tại trung điểm đoạn đuôi có màu tem.
         let mid = out.get_pixel(210, 120);
         assert!(mid[2] > 120 && mid[0] < 150, "step tail = {mid:?}");
+    }
+
+    #[test]
+    fn speech_bubble_contour_is_unified_closed_and_clamps_tail_base_for_all_four_edges() {
+        let (x, y, w, h, radius) = (20.0f32, 20.0f32, 160.0f32, 90.0f32, 10.0f32);
+        // (đầu đuôi, hai chân đuôi kỳ vọng, hướng vào trong thân)
+        let cases: [((f32, f32), (f32, f32), (f32, f32), (f32, f32)); 4] = [
+            ((100.0, -10.0), (84.0, 20.0), (116.0, 20.0), (0.0, 3.0)),
+            ((210.0, 65.0), (180.0, 51.0), (180.0, 79.0), (-3.0, 0.0)),
+            ((100.0, 140.0), (84.0, 110.0), (116.0, 110.0), (0.0, -3.0)),
+            ((10.0, 65.0), (20.0, 51.0), (20.0, 79.0), (3.0, 0.0)),
+        ];
+        for (tail, base_a, base_b, inward) in cases {
+            let contour = speech_bubble_contour(x, y, w, h, tail, radius);
+            assert!(contour.len() >= 40, "contour quá ít điểm: {}", contour.len());
+            // Đầu đuôi bo tròn nhẹ: điểm mẫu gần đầu đuôi nhất cách ≤ ~tip radius.
+            let nearest_tail = contour
+                .iter()
+                .map(|p| (p.0 - tail.0).hypot(p.1 - tail.1))
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                nearest_tail < 3.5,
+                "tail {tail:?} không nằm trên contour (gần nhất {nearest_tail})"
+            );
+            // Tâm tam giác tạo bởi hai chân đuôi + đầu đuôi phải nằm TRONG
+            // đa giác: đuôi nối liền một khối, không có cạnh cắt ngang.
+            let centroid = (
+                (base_a.0 + base_b.0 + tail.0) / 3.0,
+                (base_a.1 + base_b.1 + tail.1) / 3.0,
+            );
+            assert!(
+                point_in_polygon(centroid.0, centroid.1, &contour),
+                "tâm đuôi {centroid:?} phải nằm trong contour cho tail {tail:?}"
+            );
+            // Điểm ngay phía trong đoạn nối hai chân đuôi cũng trong thân.
+            let seam_in = (
+                (base_a.0 + base_b.0) * 0.5 + inward.0,
+                (base_a.1 + base_b.1) * 0.5 + inward.1,
+            );
+            assert!(
+                point_in_polygon(seam_in.0, seam_in.1, &contour),
+                "điểm nối chân đuôi {seam_in:?} phải nằm trong contour"
+            );
+            assert!(point_in_polygon(x + w * 0.5, y + h * 0.5, &contour));
+            // Cả 4 điểm tiếp tuyến vào góc bo phải còn nguyên vẹn (không cắt xéo góc).
+            for corner_anchor in [
+                (x + w - radius, y),
+                (x + w, y + h - radius),
+                (x + radius, y + h),
+                (x, y + radius),
+            ] {
+                assert!(
+                    contour.iter().any(|p| (p.0 - corner_anchor.0).abs() < 1e-2
+                        && (p.1 - corner_anchor.1).abs() < 1e-2),
+                    "thiếu điểm tiếp tuyến góc bo {corner_anchor:?} cho tail {tail:?}"
+                );
+            }
+            // Mọi điểm contour nằm trên chính cạnh gắn đuôi phải thuộc đoạn
+            // thẳng an toàn giữa hai góc bo (chân đuôi đã kẹp chặt).
+            for p in &contour {
+                if (p.1 - y).abs() < 1e-3 && tail.1 < y {
+                    assert!(
+                        p.0 >= x + radius - 1e-3 && p.0 <= x + w - radius + 1e-3,
+                        "điểm cạnh Trên {p:?} vượt đoạn thẳng an toàn"
+                    );
+                }
+                if (p.1 - (y + h)).abs() < 1e-3 && tail.1 > y + h {
+                    assert!(
+                        p.0 >= x + radius - 1e-3 && p.0 <= x + w - radius + 1e-3,
+                        "điểm cạnh Dưới {p:?} vượt đoạn thẳng an toàn"
+                    );
+                }
+                if (p.0 - (x + w)).abs() < 1e-3 && tail.0 > x + w {
+                    assert!(
+                        p.1 >= y + radius - 1e-3 && p.1 <= y + h - radius + 1e-3,
+                        "điểm cạnh Phải {p:?} vượt đoạn thẳng an toàn"
+                    );
+                }
+                if (p.0 - x).abs() < 1e-3 && tail.0 < x {
+                    assert!(
+                        p.1 >= y + radius - 1e-3 && p.1 <= y + h - radius + 1e-3,
+                        "điểm cạnh Trái {p:?} vượt đoạn thẳng an toàn"
+                    );
+                }
+            }
+        }
+        // Đuôi gần góc: anchor bị kẹp về phía trong, chân đuôi không lấn góc bo.
+        let tail = (28.0f32, -8.0f32);
+        let contour = speech_bubble_contour(x, y, w, h, tail, radius);
+        let anchor = (tail.0 * 0.72 + 100.0 * 0.28).clamp(32.0 + 16.0, 168.0 - 16.0);
+        let centroid = ((anchor - 16.0 + anchor + 16.0 + tail.0) / 3.0, (y + y + tail.1) / 3.0);
+        assert!(
+            point_in_polygon(centroid.0, centroid.1, &contour),
+            "đuôi gần góc phải nối liền thân"
+        );
+        for p in &contour {
+            if (p.1 - y).abs() < 1e-3 {
+                assert!(
+                    p.0 >= x + radius - 1e-3 && p.0 <= x + w - radius + 1e-3,
+                    "điểm cạnh Trên của đuôi gần góc {p:?} vượt đoạn thẳng"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rasterize_speech_bubble_has_no_seam_across_tail_base() {
+        let screen =
+            image::RgbaImage::from_pixel(260, 200, image::Rgba([40, 60, 80, 255]));
+        let anns = vec![Annotation {
+            id: 1,
+            color_rgb: 0xef4444,
+            size_level: 1,
+            kind: AnnotationKind::SpeechBubble {
+                x: 40.0,
+                y: 40.0,
+                w: 160.0,
+                h: 80.0,
+                tail_x: 120.0,
+                tail_y: 165.0,
+                text: String::new(),
+                style: BubbleStyle::Light,
+            },
+        }];
+        let out = rasterize_selection(
+            &screen,
+            CropRect { x: 0.0, y: 0.0, w: 260.0, h: 200.0 },
+            &anns,
+            1.0,
+        );
+        // Ngay chính giữa đường nối hai chân đuôi (cạnh dưới y=120): phải là
+        // nền trắng của thân chứ KHÔNG có nét viền đỏ cắt ngang.
+        for py in [114u32, 119, 120] {
+            let seam = out.get_pixel(120, py);
+            assert_eq!(
+                [seam[0], seam[1], seam[2]],
+                [255, 255, 255],
+                "pixel (120,{py}) giữa chân đuôi phải là nền trắng, got {seam:?}"
+            );
+        }
+        // Giữa đuôi cũng là nền trắng liền khối với thân.
+        let tail_mid = out.get_pixel(120, 140);
+        assert_eq!(
+            [tail_mid[0], tail_mid[1], tail_mid[2]],
+            [255, 255, 255],
+            "pixel giữa đuôi phải là nền trắng, got {tail_mid:?}"
+        );
     }
 }

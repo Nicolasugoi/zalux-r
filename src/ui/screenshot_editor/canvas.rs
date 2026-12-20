@@ -14,7 +14,7 @@ use gpui::{
 
 use crate::app::screenshot_raster::{
     Annotation, AnnotationKind, BubbleStyle, CropRect, contrast_ink_rgb, font_size,
-    highlighter_width, step_radius, stroke_width,
+    highlighter_width, speech_bubble_contour, step_radius, stroke_width,
 };
 use crate::i18n::Lang;
 use crate::ui::screenshot_editor::state::EditorState;
@@ -132,37 +132,6 @@ fn rounded_rect_path(
     );
     pb.close();
     pb.build().ok()
-}
-
-/// Hai điểm chân của đuôi tam giác trên cạnh gần nhất của thân (logical).
-fn tail_base(
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    tx: f32,
-    ty: f32,
-) -> Option<((f32, f32), (f32, f32))> {
-    if tx >= x && tx <= x + w && ty >= y && ty <= y + h {
-        return None;
-    }
-    let nx = tx.clamp(x, x + w);
-    let ny = ty.clamp(y, y + h);
-    let half = 14.0;
-    let d_top = (ty - y).abs();
-    let d_bot = (ty - (y + h)).abs();
-    let d_left = (tx - x).abs();
-    let d_right = (tx - (x + w)).abs();
-    let m = d_top.min(d_bot).min(d_left).min(d_right);
-    if m == d_top {
-        Some(((nx - half, y), (nx + half, y)))
-    } else if m == d_bot {
-        Some(((nx - half, y + h), (nx + half, y + h)))
-    } else if m == d_left {
-        Some(((x, ny - half), (x, ny + half)))
-    } else {
-        Some(((x + w, ny - half), (x + w, ny + half)))
-    }
 }
 
 /// Màu `(nền, viền, chữ)` của bong bóng theo kiểu — dùng chung với rasterizer.
@@ -406,19 +375,12 @@ pub fn build_canvas(
                         }
                     }
                     PaintKind::Bubble { x, y, w, h, tail, bg, border } => {
-                        if let Some((b1, b2)) = tail_base(*x, *y, *w, *h, tail.0, tail.1) {
-                            fill_polygon(origin, &[*tail, b1, b2][..], *bg, window);
-                        }
-                        if let Some(path) = rounded_rect_path(origin, *x, *y, *w, *h, 10.0, true) {
-                            window.paint_path(path, *bg);
-                        }
-                        if let Some(path) = rounded_rect_path(origin, *x, *y, *w, *h, 10.0, false) {
-                            window.paint_path(path, *border);
-                        }
-                        if let Some((b1, b2)) = tail_base(*x, *y, *w, *h, tail.0, tail.1) {
-                            stroke_path(origin, &[*tail, b1], false, 1.8, *border, window);
-                            stroke_path(origin, &[*tail, b2], false, 1.8, *border, window);
-                        }
+                        // Một contour khép kín duy nhất dùng chung với
+                        // rasterizer: thân + đuôi liền mạch, không còn
+                        // tam giác rời / cạnh cắt ngang chân đuôi.
+                        let contour = speech_bubble_contour(*x, *y, *w, *h, *tail, 10.0);
+                        fill_polygon(origin, &contour, *bg, window);
+                        stroke_path(origin, &contour, true, 1.8, *border, window);
                     }
                     PaintKind::Step { c, r, tail, width, color } => {
                         if let Some(t) = tail {

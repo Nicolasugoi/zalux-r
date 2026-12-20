@@ -18,9 +18,6 @@ pub const PRESET_COLORS: [u32; 8] = [
     0xef4444, 0xf97316, 0xeab308, 0x22c55e, 0x0ea5e9, 0x8b5cf6, 0xffffff, 0x111827,
 ];
 
-/// Tên 4 cỡ nét/chữ/tem.
-pub const SIZE_LEVEL_NAMES: [&str; 4] = ["S", "M", "L", "XL"];
-
 /// Tay cầm resize vùng chọn (8 hướng).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handle {

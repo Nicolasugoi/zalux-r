@@ -10,7 +10,6 @@
 //! Mọi hàm công khai bất đồng bộ trong file này chỉ được gọi trên nền
 //! (`crate::app::spawn_bg`), tuyệt đối không chặn luồng UI GPUI.
 
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -308,17 +307,24 @@ pub fn encode_rgba_png(rgba: &image::RgbaImage) -> Result<Vec<u8>, String> {
     Ok(buf.into_inner())
 }
 
-/// Sao chép RGBA vào clipboard hệ thống qua `arboard`.
+/// Sao chép RGBA vào clipboard hệ thống qua đường dùng chung
+/// (`wl-copy`/`xclip` trên Linux, `PERSISTENT_CB` ở nơi khác).
+///
+/// Tuyệt đối không tạo `arboard::Clipboard` cục bộ rồi drop ngay: trên
+/// Linux (Wayland/X11) drop instance sẽ huỷ selection clipboard khiến
+/// ảnh chụp tưởng đã chép lại không dán được sang ứng dụng khác.
 pub fn copy_rgba_to_clipboard(rgba: &image::RgbaImage) -> Result<(), String> {
-    let mut clipboard =
-        arboard::Clipboard::new().map_err(|e| format!("mở clipboard: {e}"))?;
-    clipboard
-        .set_image(arboard::ImageData {
-            width: rgba.width() as usize,
-            height: rgba.height() as usize,
-            bytes: Cow::Borrowed(rgba.as_raw()),
-        })
-        .map_err(|e| format!("ghi ảnh vào clipboard: {e}"))
+    let png = encode_rgba_png(rgba)?;
+    if crate::app::copy_image_to_clipboard(
+        &png,
+        rgba.width() as usize,
+        rgba.height() as usize,
+        rgba.as_raw().to_vec(),
+    ) {
+        Ok(())
+    } else {
+        Err("không ghi được ảnh vào bộ nhớ tạm hệ thống".to_string())
+    }
 }
 
 /// Định dạng gợi ý phím tắt cho popover composer:
