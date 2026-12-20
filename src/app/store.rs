@@ -327,6 +327,12 @@ pub struct AppStore {
     pub screenshot_capturing: bool,
     pub screenshot_session: Option<ScreenshotSession>,
     pub screenshot_seq: u64,
+
+    // --- OCR cục bộ (Slice S8) ---
+    /// Tiến độ tải mô hình OCR đang chạy (hoặc lần tải lỗi gần nhất khi `failed` có giá trị).
+    pub ocr_download: Option<crate::system::ocr::OcrDownloadProgress>,
+    /// Tăng mỗi khi tải xong/xoá mô hình để Settings và Lightbox tự refresh.
+    pub ocr_model_rev: u64,
 }
 
 impl EventEmitter<AppEvent> for AppStore {}
@@ -596,6 +602,8 @@ impl AppStore {
             screenshot_capturing: false,
             screenshot_session: None,
             screenshot_seq: 0,
+            ocr_download: None,
+            ocr_model_rev: 0,
         }
     }
 
