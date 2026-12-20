@@ -18,7 +18,7 @@ use std::time::Duration;
 use gpui::prelude::*;
 use crate::ui::zoom::{logical, px};
 use gpui::{
-    AnimationExt as _, AnyElement, App, Context, ElementId, Entity, ExternalPaths, Focusable,
+    AnimationExt as _, AnyElement, App, Context, ElementId, Entity, ExternalPaths,
     FollowMode, FontWeight, ImageSource, ListAlignment, ListOffset, ListScrollEvent, ListState,
     MouseButton, ObjectFit, Render, SharedString, Subscription, Window, canvas, div, img, list,
 };
@@ -237,7 +237,7 @@ impl ChatPaneView {
         }));
 
         // Phản ứng với sự kiện cuộn & cập nhật từ AppStore
-        let sub_store_events = cx.subscribe(&store, |this, store, event: &AppEvent, cx| match event {
+        let sub_store_events = cx.subscribe_in(&store, window, |this, store, event: &AppEvent, window, cx| match event {
             AppEvent::ScrollChatBottom => {
                 this.is_scrolled_up = false;
                 this.list_state.set_follow_mode(FollowMode::Tail);
@@ -262,6 +262,14 @@ impl ChatPaneView {
                 cx.notify();
             }
             AppEvent::ZoomChanged => this.list_state.remeasure(),
+            AppEvent::FocusChatSearch => {
+                // Focus SAU khi thanh tìm kiếm thực sự được render/mount trong cây GPUI:
+                // defer một nhịp để tránh mất focus khi hộp vừa mở (#192).
+                let input = this.chat_search_input.clone();
+                cx.defer_in(window, move |_, window, cx| {
+                    input.update(cx, |inp, cx| inp.focus(window, cx));
+                });
+            }
             AppEvent::StateChanged => {
                 cx.notify();
             }
@@ -332,8 +340,12 @@ impl ChatPaneView {
             }
         }
         if search_open && !self.last_search_open {
-            let fh = self.chat_search_input.focus_handle(cx);
-            window.focus(&fh, cx);
+            // Defer focus tới sau khi thanh tìm kiếm mount xong (#192): focus đồng bộ ngay
+            // trong lúc render dễ trượt vì phần tử chưa vào cây.
+            let input = self.chat_search_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                input.update(cx, |inp, cx| inp.focus(window, cx));
+            });
         } else if !search_open && self.last_search_open {
             self.search_list_open = false;
             if !self.chat_search_input.read(cx).value().is_empty() {
@@ -1391,17 +1403,22 @@ impl ChatPaneView {
             ));
         }
 
-        // 1. Tìm trong hội thoại (Ctrl+F)
+        // 1. Tìm trong hội thoại (`Ctrl+F` trên Windows/Linux, `Cmd+F` trên macOS — #192)
+        let search_tip: &'static str = if cfg!(target_os = "macos") {
+            t(lang, "Tìm kiếm tin nhắn (Cmd+F)", "Search messages (Cmd+F)")
+        } else {
+            t(lang, "Tìm kiếm tin nhắn (Ctrl+F)", "Search messages (Ctrl+F)")
+        };
         let st_search = self.store.clone();
         actions = actions.child(header_action_btn(
             "chat-hdr-search",
-            t(lang, "Tìm kiếm tin nhắn (Ctrl+F)", "Search messages (Ctrl+F)"),
+            search_tip,
             IconKind::Search,
             16.0,
             chat_search_open,
             pal,
             move |cx| {
-                st_search.update(cx, |s, cx| {
+                let opened = st_search.update(cx, |s, cx| {
                     s.chat_search_open = !s.chat_search_open;
                     if !s.chat_search_open {
                         s.chat_search_q.clear();
@@ -1409,7 +1426,14 @@ impl ChatPaneView {
                         s.chat_search_idx = 0;
                     }
                     cx.notify();
+                    s.chat_search_open
                 });
+                if opened {
+                    // Mở hộp tìm kiếm kèm focus tức thì vào ô tìm kiếm (#192).
+                    st_search.update(cx, |_, cx| {
+                        cx.emit(AppEvent::FocusChatSearch);
+                    });
+                }
             },
         ));
 
@@ -1622,6 +1646,26 @@ impl ChatPaneView {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
+                    .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _window, cx| {
+                        if ev.keystroke.key == "escape" {
+                            // `Esc` đóng thanh tìm kiếm và trả focus về ô soạn tin (#192).
+                            // `Enter` (kèm `Shift` để lùi) nhảy kết quả được xử lý qua
+                            // `InputEvent::PressEnter` của chính ô nhập liệu.
+                            cx.stop_propagation();
+                            this.search_list_open = false;
+                            this.store.update(cx, |s, cx| {
+                                s.chat_search_open = false;
+                                s.chat_search_q.clear();
+                                s.chat_search_hits.clear();
+                                s.chat_search_idx = 0;
+                                cx.notify();
+                            });
+                            this.store.update(cx, |_, cx| {
+                                cx.emit(AppEvent::FocusComposer);
+                            });
+                            cx.notify();
+                        }
+                    }))
                     .child(Input::new(&self.chat_search_input).small().appearance(false)),
             );
 
@@ -2557,6 +2601,9 @@ impl ChatPaneView {
                         s.chat_menu = false;
                         s.chat_search_open = true;
                         cx.notify();
+                    });
+                    st_srch.update(cx, |_, cx| {
+                        cx.emit(AppEvent::FocusChatSearch);
                     });
                 }),
             ));

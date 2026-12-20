@@ -2495,61 +2495,93 @@ pub fn send_text_now(store: Entity<AppStore>, cx: &mut App) {
     send_text_payload(store, draft, rich_styles, cx);
 }
 
+/// Phân tách danh sách đường dẫn kéo-thả thành `(tệp thường, thư mục)`, giữ nguyên thứ tự
+/// xuất hiện, loại bỏ đường dẫn rỗng và trùng lặp (#195). Đường dẫn không tồn tại/không phải
+/// thư mục được xếp vào nhóm tệp như trước đây.
+pub(crate) fn split_dropped_paths(paths: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let mut files: Vec<String> = Vec::new();
+    let mut dirs: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for path in paths {
+        if path.trim().is_empty() || !seen.insert(path.clone()) {
+            continue;
+        }
+        if Path::new(&path).is_dir() {
+            dirs.push(path);
+        } else {
+            files.push(path);
+        }
+    }
+    (files, dirs)
+}
+
 /// Đưa danh sách ảnh/tệp vào thanh preview phía trên ô soạn tin (tối đa 50 mục, khớp `pick_file`).
+/// Kéo-thả thư mục (#195): thư mục được nén và gửi ngay qua `send_folders_now` thay vì từ chối;
+/// thả hỗn hợp tệp + thư mục thì tệp vào hàng chờ đính kèm, thư mục gửi ngay kèm toast thông báo.
 pub fn queue_pending_files(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App) {
     if paths.is_empty() || store.read(cx).is_active_group_send_locked() {
         return;
     }
-    store.update(cx, |s, cx| {
-        let mut added = 0usize;
-        let mut skipped_dirs = 0usize;
-        for path in paths {
-            if s.pending_attachments.len() >= MAX_PENDING_ATTACHMENTS {
-                let msg = i18n::t(
-                    s.lang(),
-                    "Tối đa 50 ảnh/tệp trong một lượt gửi",
-                    "Maximum 50 photos/files per send",
-                );
+    let (regular_files, directories) = split_dropped_paths(paths);
+    let mixed_dir_count = directories.len();
+    let mut mixed_file_count = 0usize;
+    if !regular_files.is_empty() {
+        mixed_file_count = store.update(cx, |s, cx| {
+            let mut added = 0usize;
+            for path in regular_files {
+                if s.pending_attachments.len() >= MAX_PENDING_ATTACHMENTS {
+                    let msg = i18n::t(
+                        s.lang(),
+                        "Tối đa 50 ảnh/tệp trong một lượt gửi",
+                        "Maximum 50 photos/files per send",
+                    );
+                    s.show_toast(msg, false, cx);
+                    break;
+                }
+                if s.pending_attachments.iter().any(|x| x.path == path) {
+                    continue;
+                }
+                let p = Path::new(&path);
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("image.png")
+                    .to_string();
+                let is_img = is_image_path(&path);
+                let preview_url = if is_img { path.clone() } else { String::new() };
+                s.pending_attachments.push(PendingAttachment {
+                    path,
+                    name,
+                    preview_url,
+                    is_image: is_img,
+                });
+                added += 1;
+            }
+            if added > 0 {
+                s.sync_active_draft(now_ms());
+                cx.emit(AppEvent::FocusComposer);
+                cx.notify();
+            }
+            added
+        });
+    }
+    if !directories.is_empty() {
+        if mixed_file_count > 0 {
+            store.update(cx, |s, cx| {
+                let msg = if s.lang().is_en() {
+                    format!(
+                        "Added {mixed_file_count} file(s) to the attach queue; zipping and sending {mixed_dir_count} folder(s)…"
+                    )
+                } else {
+                    format!(
+                        "Đã thêm {mixed_file_count} tệp vào hàng chờ; đang nén và gửi {mixed_dir_count} thư mục…"
+                    )
+                };
                 s.show_toast(msg, false, cx);
-                break;
-            }
-            if s.pending_attachments.iter().any(|x| x.path == path) {
-                continue;
-            }
-            let p = Path::new(&path);
-            if p.is_dir() {
-                skipped_dirs += 1;
-                continue;
-            }
-            let name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("image.png")
-                .to_string();
-            let is_img = is_image_path(&path);
-            let preview_url = if is_img { path.clone() } else { String::new() };
-            s.pending_attachments.push(PendingAttachment {
-                path,
-                name,
-                preview_url,
-                is_image: is_img,
             });
-            added += 1;
         }
-        if added > 0 {
-            s.sync_active_draft(now_ms());
-            cx.emit(AppEvent::FocusComposer);
-            cx.notify();
-        }
-        if skipped_dirs > 0 {
-            let msg = i18n::t(
-                s.lang(),
-                "Không hỗ trợ kéo-thả thư mục, vui lòng chọn tệp hoặc nén thành .zip",
-                "Folders cannot be dropped directly — please select files or zip the folder",
-            );
-            s.show_toast(msg, true, cx);
-        }
-    });
+        send_folders_now(store, directories, cx);
+    }
 }
 
 pub fn remove_pending_attachment(store: Entity<AppStore>, path: &str, cx: &mut App) {
@@ -3499,10 +3531,16 @@ pub fn pick_file(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
-/// Chọn một thư mục, nén ở nền rồi gửi đúng chuẩn tin nhắn thư mục Zalo PC (`fType = 2`, `fdata`),
-/// đồng thời nhớ đường dẫn thư mục gốc trên máy để bấm mở trực tiếp không cần giải nén lại.
-pub fn pick_folder_and_send(store: Entity<AppStore>, cx: &mut App) {
+/// Gửi tuần tự từng thư mục trong `dirs` đúng chuẩn tin nhắn thư mục Zalo PC
+/// (`fType = 2`, `fdata`): mỗi thư mục nén ở nền bằng `folder_zip::zip_folder`
+/// (`spawn_blocking`, không chặn UI) rồi gọi `api::send_folder`, chốt
+/// `logged_in && session_gen == sess_gen` trước/sau mỗi bước. Dùng chung cho
+/// nút chọn thư mục và kéo-thả tệp/thư mục (#195); tối đa 10 thư mục mỗi lượt.
+pub fn send_folders_now(store: Entity<AppStore>, mut dirs: Vec<String>, cx: &mut App) {
     static FOLDER_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    if dirs.is_empty() {
+        return;
+    }
     let (sess_gen, tid_opt) = {
         let s = store.read(cx);
         if !s.logged_in || s.is_active_group_send_locked() {
@@ -3511,6 +3549,143 @@ pub fn pick_folder_and_send(store: Entity<AppStore>, cx: &mut App) {
         (s.session_gen, s.active.clone())
     };
     let Some(tid) = tid_opt else {
+        return;
+    };
+    if dirs.len() > 10 {
+        store.update(cx, |s, cx| {
+            if s.logged_in && s.session_gen == sess_gen {
+                let msg = i18n::t(
+                    s.lang(),
+                    "Chỉ gửi tối đa 10 thư mục mỗi lượt kéo-thả",
+                    "At most 10 folders can be sent per drop",
+                );
+                s.show_toast(msg, false, cx);
+            }
+        });
+        dirs.truncate(10);
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mut any_sent = false;
+        for dir in dirs {
+            let still_valid =
+                store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
+            if !still_valid {
+                return;
+            }
+            let folder_label = Path::new(&dir)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            cx.update(|cx| {
+                store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
+                    let msg = format!(
+                        "{} {folder_label}…",
+                        i18n::t(s.lang(), "Đang chuẩn bị thư mục", "Preparing folder")
+                    );
+                    s.show_toast(msg, false, cx);
+                });
+            });
+            let out_root = api::paste_dir();
+            let dir_for_zip = dir.clone();
+            let seq = FOLDER_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let zipped = spawn_bg(async move {
+                tokio::task::spawn_blocking(move || {
+                    crate::app::folder_zip::cleanup_stale(&out_root, Duration::from_secs(24 * 3600));
+                    let out_dir = out_root.join(format!("folder-{}-{seq}", now_ms()));
+                    crate::app::folder_zip::zip_folder(Path::new(&dir_for_zip), &out_dir)
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()))
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+
+            let zipped = match zipped {
+                Ok(z) => z,
+                Err(e) => {
+                    store.update(cx, |s, cx| {
+                        if s.logged_in && s.session_gen == sess_gen {
+                            s.show_toast(e, true, cx);
+                        }
+                    });
+                    continue;
+                }
+            };
+
+            let zip_parent = zipped.zip_path.parent().map(Path::to_path_buf);
+            // Bắt buộc kiểm tra lại phiên đăng nhập TRƯỚC KHI gửi mạng để không bao giờ gửi nhầm tài khoản.
+            let still_valid =
+                store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
+            if !still_valid {
+                if let Some(parent) = zip_parent {
+                    drop(spawn_bg(async move {
+                        let _ = tokio::fs::remove_dir_all(parent).await;
+                    }));
+                }
+                return;
+            }
+
+            let tid_bg = tid.clone();
+            let zip_path_str = zipped.zip_path.to_string_lossy().into_owned();
+            let meta = api::FolderSendMeta {
+                total_files: zipped.total_files,
+                image_count: zipped.image_count,
+                source_dir: Some(std::path::PathBuf::from(&dir)),
+            };
+            let send_res = spawn_bg(async move {
+                let res = api::send_folder(&tid_bg, &zip_path_str, &meta).await;
+                // Dọn tệp zip tạm ngay sau khi tải lên xong (đã lưu đường dẫn thư mục gốc trong `local_files`).
+                if let Some(parent) = zip_parent {
+                    let _ = tokio::fs::remove_dir_all(parent).await;
+                }
+                res
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+
+            let ok = store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return false;
+                }
+                match send_res {
+                    Ok(()) => {
+                        let msg = i18n::t(s.lang(), "Đã gửi thư mục", "Folder sent");
+                        s.show_toast(msg, false, cx);
+                        true
+                    }
+                    Err(e) => {
+                        s.show_toast(e, true, cx);
+                        false
+                    }
+                }
+            });
+            if ok {
+                any_sent = true;
+            }
+        }
+        if any_sent {
+            reload_chat_async(store.clone(), tid, cx).await;
+            load_threads_async(store, cx).await;
+        }
+    })
+    .detach();
+}
+
+/// Chọn một thư mục, nén ở nền rồi gửi đúng chuẩn tin nhắn thư mục Zalo PC (`fType = 2`, `fdata`),
+/// đồng thời nhớ đường dẫn thư mục gốc trên máy để bấm mở trực tiếp không cần giải nén lại.
+pub fn pick_folder_and_send(store: Entity<AppStore>, cx: &mut App) {
+    let (sess_gen, tid_opt) = {
+        let s = store.read(cx);
+        if !s.logged_in || s.is_active_group_send_locked() {
+            return;
+        }
+        (s.session_gen, s.active.clone())
+    };
+    let Some(_tid) = tid_opt else {
         return;
     };
     let lang = store.read(cx).lang();
@@ -3527,101 +3702,7 @@ pub fn pick_folder_and_send(store: Entity<AppStore>, cx: &mut App) {
         if !still_valid {
             return;
         }
-        let folder_label = Path::new(&dir)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        cx.update(|cx| {
-            store.update(cx, |s, cx| {
-                if !s.logged_in || s.session_gen != sess_gen {
-                    return;
-                }
-                let msg = if s.lang().is_en() {
-                    format!("Preparing folder {folder_label}…")
-                } else {
-                    format!("Đang chuẩn bị thư mục {folder_label}…")
-                };
-                s.show_toast(msg, false, cx);
-            });
-        });
-        let out_root = api::paste_dir();
-        let dir_for_zip = dir.clone();
-        let seq = FOLDER_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let zipped = spawn_bg(async move {
-            tokio::task::spawn_blocking(move || {
-                crate::app::folder_zip::cleanup_stale(&out_root, Duration::from_secs(24 * 3600));
-                let out_dir = out_root.join(format!("folder-{}-{seq}", now_ms()));
-                crate::app::folder_zip::zip_folder(Path::new(&dir_for_zip), &out_dir)
-            })
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r.map_err(|e| e.to_string()))
-        })
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()));
-
-        let zipped = match zipped {
-            Ok(z) => z,
-            Err(e) => {
-                store.update(cx, |s, cx| {
-                    if s.logged_in && s.session_gen == sess_gen {
-                        s.show_toast(e, true, cx);
-                    }
-                });
-                return;
-            }
-        };
-
-        let zip_parent = zipped.zip_path.parent().map(Path::to_path_buf);
-        // Bắt buộc kiểm tra lại phiên đăng nhập TRƯỚC KHI gửi mạng để không bao giờ gửi nhầm tài khoản.
-        let still_valid = store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
-        if !still_valid {
-            if let Some(parent) = zip_parent {
-                drop(spawn_bg(async move {
-                    let _ = tokio::fs::remove_dir_all(parent).await;
-                }));
-            }
-            return;
-        }
-
-        let tid_bg = tid.clone();
-        let zip_path_str = zipped.zip_path.to_string_lossy().into_owned();
-        let meta = api::FolderSendMeta {
-            total_files: zipped.total_files,
-            image_count: zipped.image_count,
-            source_dir: Some(std::path::PathBuf::from(&dir)),
-        };
-        let send_res = spawn_bg(async move {
-            let res = api::send_folder(&tid_bg, &zip_path_str, &meta).await;
-            // Dọn tệp zip tạm ngay sau khi tải lên xong (đã lưu đường dẫn thư mục gốc trong `local_files`).
-            if let Some(parent) = zip_parent {
-                let _ = tokio::fs::remove_dir_all(parent).await;
-            }
-            res
-        })
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()));
-
-        let ok = store.update(cx, |s, cx| {
-            if !s.logged_in || s.session_gen != sess_gen {
-                return false;
-            }
-            match send_res {
-                Ok(()) => {
-                    let msg = i18n::t(s.lang(), "Đã gửi thư mục", "Folder sent");
-                    s.show_toast(msg, false, cx);
-                    true
-                }
-                Err(e) => {
-                    s.show_toast(e, true, cx);
-                    false
-                }
-            }
-        });
-        if ok {
-            reload_chat_async(store.clone(), tid, cx).await;
-            load_threads_async(store, cx).await;
-        }
+        cx.update(|cx| send_folders_now(store, vec![dir], cx));
     })
     .detach();
 }
@@ -8686,5 +8767,46 @@ mod wire_chunk_tests {
         assert_eq!(chunks.concat(), caption);
         assert!(split_wire_text_chunks("").is_empty());
         assert_eq!(split_wire_text_chunks("ngắn"), vec!["ngắn".to_string()]);
+    }
+
+    /// #195: `split_dropped_paths` tách chuẩn tệp thường vs thư mục từ đường dẫn thật
+    /// trên đĩa, giữ thứ tự, loại trùng + rỗng, và tự dọn thư mục tạm.
+    #[test]
+    fn split_dropped_paths_separates_files_and_dirs_dedupes_and_drops_empty() {
+        let root = std::env::temp_dir().join(format!(
+            "zalux-split-dropped-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let dir_a = root.join("thư mục a");
+        let dir_b = root.join("dir-b");
+        std::fs::create_dir_all(&dir_a).expect("tạo thư mục tạm a");
+        std::fs::create_dir_all(&dir_b).expect("tạo thư mục tạm b");
+        let file_1 = root.join("file-1.txt");
+        let file_2 = root.join("ảnh 2.png");
+        std::fs::write(&file_1, b"x").expect("tạo tệp tạm 1");
+        std::fs::write(&file_2, b"y").expect("tạo tệp tạm 2");
+
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let (files, dirs) = super::split_dropped_paths(vec![
+            s(&file_1),
+            s(&dir_a),
+            String::new(),
+            s(&file_2),
+            s(&dir_a),   // trùng thư mục -> loại
+            s(&file_1),  // trùng tệp -> loại
+            "   ".to_string(),
+            s(&dir_b),
+        ]);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(files, vec![s(&file_1), s(&file_2)]);
+        assert_eq!(dirs, vec![s(&dir_a), s(&dir_b)]);
+        // Đầu vào rỗng/trùng toàn bộ -> cả hai nhóm rỗng.
+        assert_eq!(super::split_dropped_paths(vec![]), (vec![], vec![]));
+        assert_eq!(
+            super::split_dropped_paths(vec![String::new(), "  ".to_string()]),
+            (vec![], vec![])
+        );
     }
 }

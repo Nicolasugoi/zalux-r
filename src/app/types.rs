@@ -2743,6 +2743,10 @@ pub enum AppEvent {
     ComposerInsertText(String),
     ComposerSetDraft(String),
     FocusComposer,
+    /// Focus vào ô tìm kiếm trong hội thoại hiện tại (`Ctrl/Cmd+F`, #192).
+    FocusChatSearch,
+    /// Focus vào ô tìm kiếm tất cả hội thoại ở sidebar (`Ctrl/Cmd+Shift+F`, #192).
+    FocusGlobalSearch,
 }
 
 #[cfg(test)]

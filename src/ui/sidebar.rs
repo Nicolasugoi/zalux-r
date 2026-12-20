@@ -626,6 +626,16 @@ impl SidebarView {
                 this.smooth_scroll_threads_to_top(cx);
             }
         }));
+        // `Ctrl/Cmd+Shift+F` (#192): focus chắc chắn vào ô tìm kiếm toàn cục SAU khi
+        // drawer/sidebar đã mount, tránh mất focus lúc drawer vừa trượt ra.
+        subscriptions.push(cx.subscribe_in(&store, window, |this, _store, ev: &AppEvent, window, cx| {
+            if matches!(ev, AppEvent::FocusGlobalSearch) {
+                let input = this.search_input.clone();
+                cx.defer_in(window, move |_, window, cx| {
+                    input.update(cx, |inp, cx| inp.focus(window, cx));
+                });
+            }
+        }));
         subscriptions.push(cx.subscribe_in(
             &search_input,
             window,

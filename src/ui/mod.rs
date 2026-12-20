@@ -57,6 +57,39 @@ pub(crate) const MOBILE_BP: f64 = COMPACT_SIDEBAR_BP;
 /// Ngưỡng chuyển bảng Thông tin hội thoại (Info) sang ngăn kéo nổi phủ mép phải khung chat.
 const OVERLAY_INFO_BP: f64 = 1160.0;
 
+/// Hành động tìm kiếm kích hoạt bởi phím tắt `Ctrl/Cmd+F` / `Ctrl/Cmd+Shift+F` (#192).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FindShortcutAction {
+    /// Tìm trong hội thoại hiện tại.
+    ChatSearch,
+    /// Tìm tất cả hội thoại ở sidebar ngoài.
+    GlobalSearch,
+}
+
+/// Phân loại phím tắt tìm kiếm chuẩn 3 OS (#192): `ctrl_or_cmd` do caller tính theo OS
+/// (`Cmd`/`platform` trên macOS, `Ctrl` trên Windows/Linux).
+/// `Shift` luôn ưu tiên tìm toàn cục; không `Shift` thì tìm trong hội thoại khi đang ở
+/// tab Tin nhắn (`rail_tab == 0`) với một hội thoại đang mở, ngược lại tìm toàn cục.
+pub(crate) fn resolve_find_shortcut(
+    ctrl_or_cmd: bool,
+    shift: bool,
+    key: &str,
+    has_active: bool,
+    rail_tab: usize,
+) -> Option<FindShortcutAction> {
+    if !ctrl_or_cmd || !key.eq_ignore_ascii_case("f") {
+        return None;
+    }
+    if shift {
+        return Some(FindShortcutAction::GlobalSearch);
+    }
+    if has_active && rail_tab == 0 {
+        Some(FindShortcutAction::ChatSearch)
+    } else {
+        Some(FindShortcutAction::GlobalSearch)
+    }
+}
+
 /// Cửa sổ chính của Zalux trên GPUI: chuyển đổi mượt giữa màn Đăng nhập QR và
 /// Shell 3-pane, đồng thời gắn toàn bộ overlay tầng gốc.
 pub struct RootShell {
@@ -226,7 +259,9 @@ impl RootShell {
                 | AppEvent::QuitApp
                 | AppEvent::SyncIncomingCallWindow(_)
                 | AppEvent::SyncActiveCallWindow(_)
-                | AppEvent::FocusComposer => {}
+                | AppEvent::FocusComposer
+                | AppEvent::FocusChatSearch
+                | AppEvent::FocusGlobalSearch => {}
             },
         ));
 
@@ -982,7 +1017,13 @@ impl RootShell {
             return;
         }
 
-        if ctrl_or_cmd && key.eq_ignore_ascii_case("f") {
+        // Chuẩn 3 OS (#192): macOS dùng `Cmd` (`platform`), Windows/Linux dùng `Ctrl`.
+        let find_modifier = if cfg!(target_os = "macos") {
+            event.keystroke.modifiers.platform
+        } else {
+            event.keystroke.modifiers.control
+        };
+        if find_modifier && key.eq_ignore_ascii_case("f") {
             let (logged_in, has_active, rail_tab, need_drawer) = {
                 let s = self.store.read(cx);
                 (
@@ -993,27 +1034,35 @@ impl RootShell {
                 )
             };
             if logged_in {
-                if has_active && rail_tab == 0 {
-                    self.store.update(cx, |s, cx| {
-                        s.chat_search_open = !s.chat_search_open;
-                        if !s.chat_search_open {
-                            s.chat_search_q.clear();
-                            s.chat_search_hits.clear();
-                        }
-                        cx.notify();
-                    });
-                } else {
-                    self.store.update(cx, |s, cx| {
-                        s.rail_tab = 0;
-                        s.search_open = true;
-                        if need_drawer {
-                            s.show_info = false;
-                        }
-                        cx.notify();
-                    });
-                    if need_drawer {
-                        self.open_floating_drawer(cx);
+                match resolve_find_shortcut(find_modifier, shift, key, has_active, rail_tab) {
+                    Some(FindShortcutAction::ChatSearch) => {
+                        // Bấm `Ctrl/Cmd+F` lần nữa chỉ focus lại ô tìm kiếm, KHÔNG đóng hộp;
+                        // đóng bằng `Esc` hoặc nút `×` (#192).
+                        self.store.update(cx, |s, cx| {
+                            s.chat_search_open = true;
+                            cx.notify();
+                        });
+                        self.store.update(cx, |_, cx| {
+                            cx.emit(AppEvent::FocusChatSearch);
+                        });
                     }
+                    Some(FindShortcutAction::GlobalSearch) => {
+                        self.store.update(cx, |s, cx| {
+                            s.rail_tab = 0;
+                            s.search_open = true;
+                            if need_drawer {
+                                s.show_info = false;
+                            }
+                            cx.notify();
+                        });
+                        if need_drawer {
+                            self.open_floating_drawer(cx);
+                        }
+                        self.store.update(cx, |_, cx| {
+                            cx.emit(AppEvent::FocusGlobalSearch);
+                        });
+                    }
+                    None => {}
                 }
                 cx.stop_propagation();
             }
@@ -2582,5 +2631,53 @@ impl Render for RootShell {
         }
 
         root.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod find_shortcut_tests {
+    use super::{resolve_find_shortcut, FindShortcutAction};
+
+    #[test]
+    fn ctrl_or_cmd_f_without_active_thread_opens_global_search() {
+        assert_eq!(
+            resolve_find_shortcut(true, false, "f", false, 0),
+            Some(FindShortcutAction::GlobalSearch)
+        );
+        // Đang ở tab khác (Danh bạ/Thông báo…) → tìm toàn cục kể cả có hội thoại mở.
+        assert_eq!(
+            resolve_find_shortcut(true, false, "F", true, 1),
+            Some(FindShortcutAction::GlobalSearch)
+        );
+    }
+
+    #[test]
+    fn ctrl_or_cmd_f_with_active_thread_on_messages_tab_opens_chat_search() {
+        assert_eq!(
+            resolve_find_shortcut(true, false, "f", true, 0),
+            Some(FindShortcutAction::ChatSearch)
+        );
+    }
+
+    #[test]
+    fn ctrl_or_cmd_shift_f_always_opens_global_search() {
+        // Kể cả khi đang mở hội thoại ở tab Tin nhắn, `Shift` luôn thắng (#192).
+        assert_eq!(
+            resolve_find_shortcut(true, true, "f", true, 0),
+            Some(FindShortcutAction::GlobalSearch)
+        );
+        assert_eq!(
+            resolve_find_shortcut(true, true, "F", false, 2),
+            Some(FindShortcutAction::GlobalSearch)
+        );
+    }
+
+    #[test]
+    fn non_find_shortcuts_resolve_to_none() {
+        assert_eq!(resolve_find_shortcut(false, false, "f", true, 0), None);
+        assert_eq!(resolve_find_shortcut(false, true, "f", true, 0), None);
+        assert_eq!(resolve_find_shortcut(true, false, "g", true, 0), None);
+        assert_eq!(resolve_find_shortcut(true, true, "k", true, 0), None);
+        assert_eq!(resolve_find_shortcut(true, false, "", true, 0), None);
     }
 }
