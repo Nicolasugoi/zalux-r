@@ -521,6 +521,34 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
             refresh_friends_silent(store.clone(), cx);
             chat_actions::load_threads(store.clone(), cx);
         }
+        "hidden-changed" => {
+            let (logged_in, sess_gen) = {
+                let s = store.read(cx);
+                (s.logged_in, s.session_gen)
+            };
+            if !logged_in {
+                return;
+            }
+            // Ẩn/bỏ ẩn từ điện thoại: nạp lại danh sách hội thoại để đồng bộ
+            // cờ hidden + PIN server ngay, không cần restart app (#191/#190).
+            let store_hidden = store.clone();
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                chat_actions::load_threads_async(store_hidden.clone(), cx).await;
+                // Dọn `unlocked_hidden` của các thread không còn ẩn sau reload.
+                store_hidden.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
+                    let before = s.unlocked_hidden.len();
+                    s.unlocked_hidden
+                        .retain(|id| s.threads.iter().any(|t| &t.id == id && t.hidden));
+                    if s.unlocked_hidden.len() != before {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         "alias-changed" => {
             if !store.read(cx).logged_in {
                 return;

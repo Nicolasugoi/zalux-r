@@ -3361,6 +3361,10 @@ impl AppCore {
         // Cờ ẩn cục bộ chỉ ghi khi server đã xác nhận (để UI khớp mọi thiết bị).
         self.db
             .set_conversation_flags(thread_id, Some(hidden), None, None, None);
+        if !hidden {
+            // Bỏ ẩn: hội thoại không còn khoá PIN cục bộ nữa.
+            self.db.set_conversation_pin(thread_id, None);
+        }
         Ok(r)
     }
 
@@ -3393,6 +3397,10 @@ impl AppCore {
         .await
         .map_err(|e| e.to_string())?;
         check_zalo_ec(&resp, "Đặt mã ẩn trò chuyện")?;
+        // Lưu MD5 vừa đặt làm mốc server hiện tại để `sync_hidden_flags` kế
+        // tiếp không tưởng nhầm là PIN đổi từ thiết bị khác (và không hạ cấp
+        // Argon2id vừa đặt trên các dòng đã mở khoá).
+        self.db.set_setting("server_hidden_pin_md5", &pin_md5);
         Ok(resp)
     }
 
@@ -3469,6 +3477,13 @@ impl AppCore {
         }
         self.db.set_conversation_pin(thread_id, pin);
         Ok(())
+    }
+
+    /// Đồng bộ cờ `hidden` + PIN MD5 cấp tài khoản từ server vào SQLite
+    /// (xem `Db::sync_hidden_flags`): bỏ ẩn các hội thoại đã bỏ ẩn trên thiết
+    /// bị khác (#191) và gán PIN server cho hội thoại ẩn chưa có PIN (#190).
+    pub fn sync_hidden_flags(&self, hidden_ids: &[String], server_pin_md5: Option<&str>) {
+        self.db.sync_hidden_flags(hidden_ids, server_pin_md5);
     }
 
     /// Danh sách id hội thoại đã đặt mật mã (cho `Thread.pin_protected`).
@@ -8804,8 +8819,10 @@ pub(crate) fn merge_thread_sources(
             .unwrap_or("")
             .to_string();
         let r = reg.get(id.as_str());
-        let hidden = t.get("hidden").and_then(Value::as_bool).unwrap_or(false)
-            || r.map(|x| x.hidden).unwrap_or(false);
+        // Registry (đã được `sync_hidden_flags` đối chiếu với server) là chân
+        // lý khi có dòng: tránh giữ `hidden=true` cũ sau khi đã bỏ ẩn (#191).
+        let api_hidden = t.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+        let hidden = r.map(|x| x.hidden).unwrap_or(api_hidden);
         t["hidden"] = json!(hidden);
         let Some(r) = r else { continue };
         if r.muted {
@@ -13031,6 +13048,53 @@ mod live_debug_tests {
             upgraded_hash.starts_with("argon2id$"),
             "PIN MD5 cũ phải được nâng cấp lên Argon2id: {upgraded_hash}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_hidden_flags_enables_server_pin_verify_upgrade_and_unhide() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo-app-chat-hidden-sync-test-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = AppCore::new(dir.clone(), tx).expect("AppCore::new");
+        core.db
+            .switch_account(&dir, "1000777")
+            .expect("switch_account");
+        let md5_2580 = format!("{:x}", md5::compute(b"2580"));
+        let md5_9999 = format!("{:x}", md5::compute(b"9999"));
+
+        // Đồng bộ ẩn từ mobile kèm PIN server: nhập đúng PIN 4 số phải khớp
+        // (#190), sai PIN bị từ chối fail-closed, và tự nâng cấp lên Argon2id.
+        core.sync_hidden_flags(&["t_hidden1".to_string()], Some(&md5_2580));
+        assert!(core.thread_pin_ids().iter().any(|id| id == "t_hidden1"));
+        assert!(!core.verify_thread_pin("t_hidden1", "0000"));
+        assert!(core.verify_thread_pin("t_hidden1", "2580"));
+        let (_, upgraded_hash) = core
+            .db
+            .conversation_pin("t_hidden1")
+            .expect("pin sau nâng cấp");
+        assert!(
+            upgraded_hash.starts_with("argon2id$"),
+            "PIN server MD5 phải được nâng cấp lên Argon2id: {upgraded_hash}"
+        );
+        // Sync lại cùng PIN server không được hạ cấp Argon2id vừa nâng cấp.
+        core.sync_hidden_flags(&["t_hidden1".to_string()], Some(&md5_2580));
+        assert!(core.verify_thread_pin("t_hidden1", "2580"));
+
+        // Đổi PIN trên mobile: PIN cũ bị từ chối, PIN mới khớp.
+        core.sync_hidden_flags(&["t_hidden1".to_string()], Some(&md5_9999));
+        assert!(!core.verify_thread_pin("t_hidden1", "2580"));
+        assert!(core.verify_thread_pin("t_hidden1", "9999"));
+
+        // Bỏ ẩn trên mobile (#191): hidden=false, hết PIN, verify fail-closed.
+        core.sync_hidden_flags(&[], None);
+        assert!(!core.db.is_conversation_hidden("t_hidden1").unwrap_or(true));
+        assert!(!core.thread_pin_ids().iter().any(|id| id == "t_hidden1"));
+        assert!(!core.verify_thread_pin("t_hidden1", "9999"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

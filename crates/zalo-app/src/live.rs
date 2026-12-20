@@ -894,6 +894,17 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 );
                 continue;
             }
+            // Ẩn/bỏ ẩn hội thoại từ điện thoại (vd `add_hidden_convers`,
+            // `del_hidden_convers`, `update_hidden_convers`, `update_pin_hidden`):
+            // phát `hidden-changed` để UI đồng bộ lại realtime (#191/#190).
+            let act_type_lower = act_type.to_ascii_lowercase();
+            if act_type_lower.contains("hidden")
+                || act_type_lower.contains("hide_convers")
+                || act_type_lower.contains("hidden_convers")
+            {
+                core.emit("hidden-changed", json!({ "source": act_type }));
+                continue;
+            }
             if let Some(ev) = parse_group_event(content) {
                 dispatch_group_event(core, &effective_me_uid, &ev, act_type);
                 continue;
@@ -3838,6 +3849,29 @@ mod tests {
         assert!(
             rx.try_recv().is_err(),
             "update_alias không được phát đôi sự kiện alias-changed"
+        );
+    }
+
+    #[test]
+    fn hidden_convers_control_emits_hidden_changed() {
+        let (core, mut rx, _dir) = core_with_events();
+        let pkt = json!({
+            "data": {
+                "controls": [{
+                    "content": {
+                        "act_type": "del_hidden_convers",
+                        "data": r#"{"threadId":"1003001"}"#
+                    }
+                }]
+            }
+        });
+        dispatch_chat(&core, "me1", &pkt);
+        let (ev, payload) = rx.try_recv().expect("del_hidden_convers phải emit hidden-changed");
+        assert_eq!(ev, "hidden-changed");
+        assert_eq!(payload["source"], "del_hidden_convers");
+        assert!(
+            rx.try_recv().is_err(),
+            "del_hidden_convers không được phát đôi sự kiện hidden-changed"
         );
     }
 

@@ -6296,6 +6296,100 @@ fn merge_call_content(old: &str, new: &str) -> String {
             .collect()
     }
 
+    /// Chuẩn hoá hash PIN MD5 cấp tài khoản từ server (`hiddenconvers/get-all`):
+    /// trim + lowercase, chỉ nhận đúng 32 ký tự hex (bỏ qua rỗng / `"0"` / sai dạng).
+    fn normalize_server_pin_md5(pin: Option<&str>) -> Option<String> {
+        let lowered = pin?.trim().to_ascii_lowercase();
+        if lowered.len() == 32 && lowered.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(lowered)
+        } else {
+            None
+        }
+    }
+
+    /// Đồng bộ cờ `hidden` trong DB với danh sách chính thức từ server
+    /// (`/api/hiddenconvers/get-all`), trong 1 transaction duy nhất:
+    /// - Bước A (#191): gỡ `hidden=1` cũ của mọi hội thoại đã được bỏ ẩn trên
+    ///   thiết bị khác, đặt `hidden=1` cho danh sách server, và xoá sạch PIN
+    ///   cục bộ của các hội thoại không còn ẩn.
+    /// - Bước B (#190): lưu hash PIN MD5 cấp tài khoản từ server vào
+    ///   `settings["server_hidden_pin_md5"]` và gán (`pin_salt=''`,
+    ///   `pin_hash=<md5>`) cho hội thoại ẩn chưa có PIN cục bộ; khi PIN server
+    ///   thay đổi thì gán lại cho toàn bộ hội thoại ẩn. Nhờ
+    ///   `vault::verify_pin_hash("", md5, pin)` nên lần nhập đúng PIN đầu tiên
+    ///   sẽ tự nâng cấp dòng đó lên Argon2id.
+    pub fn sync_hidden_flags(&self, hidden_ids: &[String], server_pin_md5: Option<&str>) {
+        let mut clean_ids: Vec<String> = Vec::with_capacity(hidden_ids.len());
+        let mut seen = std::collections::HashSet::new();
+        for raw in hidden_ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                continue;
+            }
+            let stripped = trimmed
+                .strip_prefix('u')
+                .or_else(|| trimmed.strip_prefix('g'))
+                .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or(trimmed);
+            if !stripped.is_empty() && stripped != "0" && seen.insert(stripped.to_string()) {
+                clean_ids.push(stripped.to_string());
+            }
+        }
+        let Ok(mut conn) = self.lock() else { return };
+        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        else {
+            return;
+        };
+        let prev_server_pin: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'server_hidden_pin_md5'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let next_server_pin = Self::normalize_server_pin_md5(server_pin_md5);
+        // Bước A: server là chân lý cho cờ hidden.
+        let _ = tx.execute("UPDATE conversations SET hidden = 0 WHERE hidden != 0", []);
+        if !clean_ids.is_empty() {
+            let now = now_seconds();
+            if let Ok(mut stmt) = tx.prepare_cached(
+                "INSERT INTO conversations (id, hidden, updated_at) VALUES (?1, 1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET hidden = 1, updated_at = excluded.updated_at",
+            ) {
+                for id in &clean_ids {
+                    let _ = stmt.execute(rusqlite::params![id, now]);
+                }
+            }
+        }
+        let _ = tx.execute(
+            "UPDATE conversations SET pin_salt = '', pin_hash = ''
+             WHERE hidden = 0 AND (COALESCE(pin_hash, '') != '' OR COALESCE(pin_salt, '') != '')",
+            [],
+        );
+        // Bước B: PIN server cấp tài khoản cho các hội thoại đang ẩn.
+        if let Some(ref new_md5) = next_server_pin {
+            let _ = tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('server_hidden_pin_md5', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![new_md5],
+            );
+            let pin_changed = prev_server_pin.as_deref() != Some(new_md5.as_str());
+            if pin_changed {
+                let _ = tx.execute(
+                    "UPDATE conversations SET pin_salt = '', pin_hash = ?1 WHERE hidden = 1",
+                    rusqlite::params![new_md5],
+                );
+            } else {
+                let _ = tx.execute(
+                    "UPDATE conversations SET pin_salt = '', pin_hash = ?1
+                     WHERE hidden = 1 AND COALESCE(pin_hash, '') = ''",
+                    rusqlite::params![new_md5],
+                );
+            }
+        }
+        let _ = tx.commit();
+    }
+
     /// Tên hiển thị đã lưu trong `conversations.name` cho `thread_id`,
     /// bỏ qua chuỗi rỗng hoặc ID thô (uid số thuần / globalId 32 ký tự).
     pub fn conversation_name(&self, thread_id: &str) -> Option<String> {
@@ -6377,7 +6471,17 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             }) {
                 Ok((salt, hash)) => {
-                    if !salt.trim().is_empty() && !hash.trim().is_empty() {
+                    let salt_trimmed = salt.trim();
+                    let hash_trimmed = hash.trim();
+                    // [CRIT-05] fail-closed: cần hash không rỗng; salt rỗng chỉ
+                    // hợp lệ khi hash là MD5 32-hex cấp tài khoản từ server
+                    // (`sync_hidden_flags` Bước B, `pin_salt=''` + `pin_hash=<md5>`)
+                    // để `vault::verify_pin_hash("", md5, pin)` xác thực được.
+                    let has_salted_hash = !salt_trimmed.is_empty() && !hash_trimmed.is_empty();
+                    let has_server_md5 = salt_trimmed.is_empty()
+                        && hash_trimmed.len() == 32
+                        && hash_trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+                    if has_salted_hash || has_server_md5 {
                         Ok(Some((salt, hash)))
                     } else {
                         Ok(None)
@@ -11004,6 +11108,65 @@ mod tests {
         assert!(server_muted.contains("g_muted"));
         assert!(server_muted.contains("g_unknown"));
         assert!(!server_muted.contains("1000001"));
+    }
+
+    #[test]
+    fn sync_hidden_flags_unhides_on_server_and_clears_local_pin() {
+        let dir = TempDir::new("hidden-unhide");
+        let db = Db::open(&dir.0).expect("open db");
+        db.remember_conversation("1002001", "An", "", "user");
+        db.set_conversation_flags("1002001", Some(true), None, None, None);
+        db.set_conversation_pin("1002001", Some("2580"));
+        assert!(db.is_conversation_hidden("1002001").unwrap_or(false));
+        assert!(db.conversation_pin_ids().iter().any(|id| id == "1002001"));
+
+        // Bỏ ẩn trên điện thoại: server không còn trả thread này nữa.
+        db.sync_hidden_flags(&[], None);
+
+        assert!(!db.is_conversation_hidden("1002001").unwrap_or(true));
+        let row = db
+            .conversations()
+            .into_iter()
+            .find(|c| c.id == "1002001")
+            .expect("row 1002001");
+        assert!(!row.hidden);
+        assert_eq!(db.verify_conversation_pin_status("1002001").unwrap(), None);
+        assert!(!db.conversation_pin_ids().iter().any(|id| id == "1002001"));
+    }
+
+    #[test]
+    fn sync_hidden_flags_assigns_server_md5_pin_and_tracks_pin_change() {
+        let dir = TempDir::new("hidden-server-pin");
+        let db = Db::open(&dir.0).expect("open db");
+        db.remember_conversation("1002002", "Bình", "", "user");
+        let md5_2580 = format!("{:x}", md5::compute(b"2580"));
+        let md5_9999 = format!("{:x}", md5::compute(b"9999"));
+
+        db.sync_hidden_flags(&["u1002002".to_string()], Some(&md5_2580));
+
+        assert!(db.is_conversation_hidden("1002002").unwrap_or(false));
+        assert!(db.conversation_pin_ids().iter().any(|id| id == "1002002"));
+        assert_eq!(
+            db.setting("server_hidden_pin_md5").as_deref(),
+            Some(md5_2580.as_str())
+        );
+        let (salt, hash) = db
+            .verify_conversation_pin_status("1002002")
+            .unwrap()
+            .expect("server MD5 pin");
+        assert_eq!(salt, "");
+        assert_eq!(hash, md5_2580);
+        assert_eq!(crate::vault::verify_pin_hash(&salt, &hash, "2580"), (true, true));
+        assert_eq!(crate::vault::verify_pin_hash(&salt, &hash, "0000"), (false, false));
+
+        // Đổi PIN trên điện thoại: PIN mới có hiệu lực, PIN cũ bị từ chối.
+        db.sync_hidden_flags(&["1002002".to_string()], Some(&md5_9999));
+        let (salt, hash) = db
+            .verify_conversation_pin_status("1002002")
+            .unwrap()
+            .expect("server MD5 pin mới");
+        assert_eq!(crate::vault::verify_pin_hash(&salt, &hash, "9999"), (true, true));
+        assert_eq!(crate::vault::verify_pin_hash(&salt, &hash, "2580"), (false, false));
     }
 
     #[test]
