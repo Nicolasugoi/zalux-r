@@ -261,7 +261,8 @@ impl RootShell {
                 | AppEvent::SyncActiveCallWindow(_)
                 | AppEvent::FocusComposer
                 | AppEvent::FocusChatSearch
-                | AppEvent::FocusGlobalSearch => {}
+                | AppEvent::FocusGlobalSearch
+                | AppEvent::StartScreenshotCapture { .. } => {}
             },
         ));
 
@@ -1130,7 +1131,14 @@ impl RootShell {
 
         // Khoá ứng dụng: mirror đường capture Ctrl+L sẵn có của app_lock::track
         // (shortcut() tự chuyển Unlock khi đã có PIN, Create khi chưa có).
-        // `screenshot_with_zalux` / `screenshot_hide_zalux` sẽ nối ở Slice S6.
+        if matches_hotkey(&hotkeys.screenshot_with_zalux) {
+            crate::app::screenshot_actions::request_screenshot(self.store.clone(), false, cx);
+            return;
+        }
+        if matches_hotkey(&hotkeys.screenshot_hide_zalux) {
+            crate::app::screenshot_actions::request_screenshot(self.store.clone(), true, cx);
+            return;
+        }
         if matches_hotkey(&hotkeys.lock_app) {
             self.store.update(cx, |s, cx| {
                 s.app_lock.shortcut();

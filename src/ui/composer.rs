@@ -32,7 +32,7 @@ use gpui_component::input::{
 use gpui_component::tooltip::Tooltip;
 
 use crate::api;
-use crate::app::{AppEvent, AppStore, chat_actions, media_actions, spawn_bg};
+use crate::app::{AppEvent, AppStore, chat_actions, media_actions, screenshot_actions, spawn_bg};
 use crate::emoji_shortcode;
 use crate::i18n::{Lang, t};
 use crate::ui::common::{
@@ -803,6 +803,9 @@ pub struct ComposerView {
     attach_menu_open: bool,
     attach_menu_gen: u64,
     attach_menu_closed_at: Option<Instant>,
+    screenshot_menu_open: bool,
+    screenshot_menu_gen: u64,
+    screenshot_menu_closed_at: Option<Instant>,
     suppress_change: bool,
     /// Composer này thuộc cửa sổ lightbox riêng (true) hay cửa sổ chính (false):
     /// chỉ xử lý ComposerInsertText/FocusComposer khi khớp `store.lightbox_in_window`.
@@ -973,6 +976,8 @@ impl ComposerView {
                     cx.notify();
                 }
                 AppEvent::ComposerSetDraft(text) => {
+                    // Đổi hội thoại (hoặc nạp nháp mới): đóng popover chụp màn hình.
+                    this.screenshot_menu_open = false;
                     let next = text.clone();
                     // Đặt văn bản mới từ ngoài: token cũ không còn hợp lệ, reset chữ ký
                     // để lần đồng bộ kế tiếp áp đúng emoji span của nháp mới (hoặc không chạm
@@ -1029,6 +1034,9 @@ impl ComposerView {
             attach_menu_open: false,
             attach_menu_gen: 0,
             attach_menu_closed_at: None,
+            screenshot_menu_open: false,
+            screenshot_menu_gen: 0,
+            screenshot_menu_closed_at: None,
             suppress_change: false,
             mention_sel_idx: 0,
             mention_last_query: String::new(),
@@ -1445,6 +1453,12 @@ impl ComposerView {
             }
             if self.attach_menu_open {
                 self.attach_menu_open = false;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.screenshot_menu_open {
+                self.screenshot_menu_open = false;
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -1995,6 +2009,8 @@ impl ComposerView {
                 this.attach_menu_open = !this.attach_menu_open;
                 if this.attach_menu_open {
                     this.attach_menu_gen = this.attach_menu_gen.wrapping_add(1);
+                    // Hai popover không đè nhau: mở menu tệp thì đóng menu chụp màn hình.
+                    this.screenshot_menu_open = false;
                 }
                 cx.notify();
             }))
@@ -2103,6 +2119,205 @@ impl ComposerView {
                         .with_easing(gpui::ease_out_quint()),
                     |el, delta| el.opacity(0.2 + 0.8 * delta).bottom(px(36.0 - (1.0 - delta) * 6.0)),
                 );
+            wrap = wrap.child(gpui::deferred(menu).with_priority(30));
+        }
+        wrap.into_any_element()
+    }
+
+    /// Nút chụp màn hình: bấm mở popover 2 chế độ (kèm Zalux / không gồm Zalux)
+    /// ngay phía trên nút, kèm gợi ý phím tắt sống từ cài đặt.
+    fn render_screenshot_button(&self, lang: Lang, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.screenshot_menu_open;
+        let gen = self.screenshot_menu_gen;
+        let button = div()
+            .id("tool-screenshot")
+            .size(px(30.0))
+            .rounded(px(8.0))
+            .bg(if open {
+                pal.accent_soft
+            } else {
+                gpui::transparent_black()
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .hover(move |s| {
+                s.bg(if open {
+                    pal.accent_soft
+                } else {
+                    pal.hover_subtle
+                })
+            })
+            .when(!open, |el| {
+                el.tooltip(move |window, cx| {
+                    Tooltip::new(t(lang, "Chụp màn hình", "Capture screenshot"))
+                        .build(window, cx)
+                })
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                // Bấm đúng nút khi menu đang mở: `on_mouse_down_out` đã đóng trước, không mở lại.
+                if this
+                    .screenshot_menu_closed_at
+                    .take()
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(300))
+                {
+                    return;
+                }
+                this.screenshot_menu_open = !this.screenshot_menu_open;
+                if this.screenshot_menu_open {
+                    this.screenshot_menu_gen = this.screenshot_menu_gen.wrapping_add(1);
+                    // Hai popover không đè nhau: mở menu chụp màn hình thì đóng menu tệp.
+                    this.attach_menu_open = false;
+                }
+                cx.notify();
+            }))
+            .child(icon(
+                IconKind::Screenshot,
+                17.0,
+                if open { pal.accent_fg } else { pal.muted },
+            ));
+
+        let (hint_with, hint_hide) = {
+            let s = self.store.read(cx);
+            let is_macos = cfg!(target_os = "macos");
+            (
+                crate::system::screenshot::format_hotkey_hint(
+                    &s.shell_settings.hotkeys.screenshot_with_zalux,
+                    is_macos,
+                ),
+                crate::system::screenshot::format_hotkey_hint(
+                    &s.shell_settings.hotkeys.screenshot_hide_zalux,
+                    is_macos,
+                ),
+            )
+        };
+
+        let item = |id: &'static str,
+                    kind: IconKind,
+                    title: &'static str,
+                    hint: String,
+                    exclude_zalux: bool,
+                    cx: &mut Context<Self>|
+         -> AnyElement {
+            let mut row = div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .px(px(9.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.hover_subtle))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.screenshot_menu_open = false;
+                    cx.notify();
+                    screenshot_actions::request_screenshot(
+                        this.store.clone(),
+                        exclude_zalux,
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .size(px(26.0))
+                        .flex_shrink_0()
+                        .rounded(px(7.0))
+                        .bg(pal.accent_soft)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(kind, 15.0, pal.accent_fg)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text)
+                        .child(title),
+                );
+            if !hint.is_empty() {
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(pal.hover_subtle)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.muted)
+                        .child(hint),
+                );
+            }
+            row.into_any_element()
+        };
+
+        let with_item = item(
+            "shot-mode-with-zalux",
+            IconKind::Screenshot,
+            t(lang, "Chụp kèm cửa sổ Zalux", "Capture with Zalux"),
+            hint_with,
+            false,
+            cx,
+        );
+        let hide_item = item(
+            "shot-mode-hide-zalux",
+            IconKind::EyeOff,
+            t(lang, "Chụp không gồm Zalux", "Capture without Zalux"),
+            hint_hide,
+            true,
+            cx,
+        );
+
+        let mut wrap = div().relative().flex_shrink_0().child(button);
+        if open {
+            let menu = div()
+                .id("screenshot-menu")
+                .absolute()
+                .left(px(-4.0))
+                .w(px(286.0))
+                .p(px(5.0))
+                .rounded(px(12.0))
+                .bg(pal.glass)
+                .border_1()
+                .border_color(pal.border_strong)
+                .shadow(vec![BoxShadow {
+                    color: hexa(0x000000, if pal.is_dark { 0.44 } else { 0.14 }),
+                    offset: point(px(0.0), px(6.0)),
+                    blur_radius: px(22.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }])
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    if this.screenshot_menu_open {
+                        this.screenshot_menu_open = false;
+                        this.screenshot_menu_closed_at = Some(Instant::now());
+                        cx.notify();
+                    }
+                }))
+                .child(with_item)
+                .child(hide_item);
+            let menu: AnyElement = if cx.reduce_motion() {
+                menu.bottom(px(36.0)).into_any_element()
+            } else {
+                menu.with_animation(
+                    ("composer-screenshot-menu-in", gen),
+                    gpui::Animation::new(Duration::from_millis(140))
+                        .with_easing(gpui::ease_out_quint()),
+                    |el, delta| el.opacity(0.2 + 0.8 * delta).bottom(px(36.0 - (1.0 - delta) * 6.0)),
+                )
+                .into_any_element()
+            };
             wrap = wrap.child(gpui::deferred(menu).with_priority(30));
         }
         wrap.into_any_element()
@@ -2821,6 +3036,8 @@ impl ComposerView {
                     chat_actions::open_send_card(store_card.clone(), cx);
                 }),
             ))
+            // 3c. Chụp màn hình (popover 2 chế độ kèm/ẩn Zalux)
+            .child(self.render_screenshot_button(lang, pal, cx))
             // 4. Định dạng tin nhắn Aa
             .child(
                 div()

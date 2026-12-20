@@ -322,6 +322,11 @@ pub struct AppStore {
     pub media_cache_rev: u64,
     /// Cảnh báo khi OS Keyring không khả dụng (phiên đang chạy an toàn ở chế độ chỉ lưu RAM).
     pub keyring_warning: Option<String>,
+
+    // --- Chụp màn hình (Slice S6) ---
+    pub screenshot_capturing: bool,
+    pub screenshot_session: Option<ScreenshotSession>,
+    pub screenshot_seq: u64,
 }
 
 impl EventEmitter<AppEvent> for AppStore {}
@@ -588,6 +593,9 @@ impl AppStore {
             global_msg_search_limit: 20,
             media_cache_rev: 0,
             keyring_warning: None,
+            screenshot_capturing: false,
+            screenshot_session: None,
+            screenshot_seq: 0,
         }
     }
 

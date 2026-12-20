@@ -9,6 +9,7 @@ pub mod events;
 pub mod folder_zip;
 pub mod media_actions;
 pub mod media_cache;
+pub mod screenshot_actions;
 pub mod social_actions;
 pub mod store;
 pub mod types;

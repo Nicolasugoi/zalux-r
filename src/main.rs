@@ -345,6 +345,19 @@ fn sync_lightbox_window(
     }
 }
 
+/// Đồng bộ phiên chụp màn hình (Slice S6): khi `store.screenshot_session` có dữ liệu,
+/// đính kèm ảnh PNG vào khung chat hiện tại rồi đóng phiên (tự khôi phục cửa sổ chính
+/// nếu chụp ở chế độ ẩn Zalux). Slice S7 sẽ thay thân hàm này để mở cửa sổ
+/// `ScreenshotEditorView` toàn màn hình thay cho luồng đính kèm trực tiếp.
+fn sync_screenshot_window(store: &Entity<app::AppStore>, cx: &mut App) {
+    let Some(session) = store.read(cx).screenshot_session.clone() else {
+        return;
+    };
+    let rgba = session.screen.rgba.clone();
+    app::screenshot_actions::complete_screenshot_send_or_attach(store.clone(), rgba, false, cx);
+    app::screenshot_actions::close_screenshot_session(store.clone(), cx);
+}
+
 fn save_lightbox_bounds(window: &mut gpui::Window) {
     let maximized = window.is_maximized();
     let (x, y, w, h) = match window.window_bounds() {
@@ -885,6 +898,14 @@ fn main() {
             })
             .detach();
         }
+        // Đồng bộ phiên chụp màn hình theo `store.screenshot_session` (Slice S6).
+        {
+            let ss_store = store.clone();
+            cx.observe(&store, move |_, cx| {
+                sync_screenshot_window(&ss_store, cx);
+            })
+            .detach();
+        }
 
         // Đăng ký bộ lắng nghe mức ứng dụng (sống ngay cả khi cửa sổ chính đang thu gọn xuống khay hệ thống).
         {
@@ -1011,6 +1032,99 @@ fn main() {
                         snap.clone(),
                         cx,
                     );
+                }
+                app::AppEvent::StartScreenshotCapture { exclude_zalux } => {
+                    let exclude_zalux = *exclude_zalux;
+                    if store.read(cx).screenshot_capturing
+                        || store.read(cx).screenshot_session.is_some()
+                    {
+                        return;
+                    }
+                    let scale_hint = match *main_win_sub.borrow() {
+                        Some(h) => h
+                            .update(cx, |_, window, _| window.scale_factor())
+                            .ok()
+                            .filter(|s| s.is_finite() && *s > 0.0)
+                            .unwrap_or(1.0),
+                        None => 1.0,
+                    };
+                    let target_thread_id = store.read(cx).active.clone();
+                    let lang = store.read(cx).lang();
+                    store.update(cx, |s, cx| {
+                        s.screenshot_capturing = true;
+                        cx.notify();
+                    });
+                    if exclude_zalux {
+                        if let Some(h) = *main_win_sub.borrow() {
+                            let _ = h.update(cx, |_, window, _| window.minimize_window());
+                        }
+                    }
+                    let store_spawn = store.clone();
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        if exclude_zalux {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(240))
+                                .await;
+                        }
+                        let result =
+                            app::spawn_bg(system::screenshot::capture_screen(scale_hint)).await;
+                        match result {
+                            Ok(Ok(captured)) => {
+                                store_spawn.update(cx, |s, cx| {
+                                    s.screenshot_seq = s.screenshot_seq.wrapping_add(1);
+                                    let session_id = s.screenshot_seq;
+                                    s.screenshot_session = Some(app::ScreenshotSession {
+                                        session_id,
+                                        screen: std::sync::Arc::new(captured),
+                                        exclude_zalux,
+                                        target_thread_id,
+                                    });
+                                    s.screenshot_capturing = false;
+                                    cx.notify();
+                                });
+                            }
+                            Ok(Err(system::screenshot::CaptureError::Cancelled)) => {
+                                store_spawn.update(cx, |s, cx| {
+                                    s.screenshot_capturing = false;
+                                    cx.notify();
+                                });
+                                if exclude_zalux {
+                                    store_spawn.update(cx, |_, cx| {
+                                        cx.emit(app::AppEvent::FocusMainWindow);
+                                    });
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                let msg = err.user_message(lang);
+                                store_spawn.update(cx, |s, cx| {
+                                    s.screenshot_capturing = false;
+                                    s.show_toast(msg, true, cx);
+                                });
+                                if exclude_zalux {
+                                    store_spawn.update(cx, |_, cx| {
+                                        cx.emit(app::AppEvent::FocusMainWindow);
+                                    });
+                                }
+                            }
+                            Err(join_err) => {
+                                store_spawn.update(cx, |s, cx| {
+                                    s.screenshot_capturing = false;
+                                    let msg = if lang.is_en() {
+                                        format!("Screenshot task failed: {join_err}")
+                                    } else {
+                                        format!("Tác vụ chụp màn hình lỗi: {join_err}")
+                                    };
+                                    s.show_toast(msg, true, cx);
+                                });
+                                if exclude_zalux {
+                                    store_spawn.update(cx, |_, cx| {
+                                        cx.emit(app::AppEvent::FocusMainWindow);
+                                    });
+                                }
+                            }
+                        }
+                    })
+                    .detach();
                 }
                 _ => {}
             })

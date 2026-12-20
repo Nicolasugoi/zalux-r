@@ -51,6 +51,7 @@ rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 notify-rust = { version = "4.19.0", default-features = false, features = ["z"] }
 zbus = { version = "6", default-features = false, features = ["proxy", "default-rt"] }
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }
+x11rb = "0.13"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
