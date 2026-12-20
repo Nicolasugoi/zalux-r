@@ -1,4 +1,4 @@
-//! Cửa sổ overlay chỉnh sửa chụp màn hình toàn màn hình chuẩn ShareX
+//! Cửa sổ overlay chỉnh sửa chụp màn hình toàn màn hình tích hợp
 //! (Slice S7, 100% Pure Rust + GPUI).
 //!
 //! Vòng đời: mở từ `sync_screenshot_window` trong `src/main.rs` với
@@ -984,7 +984,7 @@ impl ScreenshotEditorView {
                 cx.notify();
             }
             DrawTool::Text | DrawTool::SpeechBubble => {
-                // Kiểu ShareX/Figma: trúng annotation sẵn có thì sửa/kéo/resize
+                // Trúng annotation sẵn có thì sửa/kéo/resize trực tiếp
                 // ngay; CHỈ click vùng trống mới tạo annotation mới.
                 if ev.click_count >= 2 {
                     if let Some(id) = self.state.hit_test(ix, iy, tol) {

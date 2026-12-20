@@ -84,7 +84,7 @@ pub enum DrawTool {
 }
 
 impl DrawTool {
-    /// Phím tắt đơn ký tự chuẩn ShareX của từng công cụ (chữ thường, không `Ctrl/Cmd`).
+    /// Phím tắt đơn ký tự của từng công cụ (chữ thường, không `Ctrl/Cmd`).
     pub fn shortcut(self) -> char {
         match self {
             DrawTool::Select => 'v',

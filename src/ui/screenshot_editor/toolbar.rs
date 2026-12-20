@@ -2,7 +2,7 @@
 //! - Góc TRÊN-PHẢI: pill OCR (`ScanText` + "Đọc chữ"/"OCR") với hook
 //!   `ocr_busy`/`trigger_ocr` sạch cho slice OCR nối sau.
 //! - Góc DƯỚI-PHẢI: dock kính mờ nhiều hàng trong `BAR_W` — hàng 1 gồm 11
-//!   công cụ ShareX + Undo/Redo/Xoá hết, hàng 2 thuộc tính theo ngữ cảnh
+//!   công cụ chú thích + Undo/Redo/Xoá hết, hàng 2 thuộc tính theo ngữ cảnh
 //!   (8 màu, 4 cỡ, tuỳ chọn Blur/Step/Bubble), hàng 3 hành động kết thúc.
 //!
 //! Nút mặc định theo `shell_settings.screenshot_default_send` tô nền

@@ -13,7 +13,7 @@ use crate::app::screenshot_raster::{
 /// Các mức phóng đại kính lúp pixel.
 pub const LOUPE_ZOOM_LEVELS: [u8; 7] = [2, 3, 4, 6, 8, 12, 16];
 
-/// 8 màu chuẩn ShareX của thanh thuộc tính.
+/// 8 màu chuẩn của thanh thuộc tính chú thích ảnh chụp.
 pub const PRESET_COLORS: [u32; 8] = [
     0xef4444, 0xf97316, 0xeab308, 0x22c55e, 0x0ea5e9, 0x8b5cf6, 0xffffff, 0x111827,
 ];

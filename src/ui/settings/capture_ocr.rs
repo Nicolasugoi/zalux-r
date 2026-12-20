@@ -20,7 +20,7 @@ impl SettingsModalView {
         let st_ocr = self.store.clone();
         let st_ocr_auto = self.store.clone();
 
-        // --- Cột trái: Chụp màn hình (ShareX) ---
+        // --- Cột trái: Chụp màn hình ---
         let send_card = div()
             .w_full()
             .rounded(px(12.0))
