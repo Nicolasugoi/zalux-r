@@ -691,6 +691,33 @@ impl EditorState {
             .map(|a| a.id)
     }
 
+    /// Tay cầm đổi cỡ góc dưới-phải `(x + w, y + h)` của bong bóng đang chọn:
+    /// trúng khi điểm ảnh nằm trong biên `tol + 4.0` quanh góc đó.
+    pub fn hit_test_bubble_resize(&self, ix: f32, iy: f32, tol: f32) -> Option<u64> {
+        let id = self.selected_ann_id?;
+        let ann = self.annotation(id)?;
+        if let AnnotationKind::SpeechBubble { x, y, w, h, .. } = &ann.kind {
+            let t = tol + 4.0;
+            let (cx, cy) = (*x + *w, *y + *h);
+            if (ix - cx).abs() <= t && (iy - cy).abs() <= t {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Đổi kích thước bong bóng theo góc dưới-phải `(ix, iy)`, kẹp tối thiểu
+    /// `(min_w, min_h)` và không vượt biên phải/dưới của ảnh.
+    pub fn resize_bubble(&mut self, id: u64, ix: f32, iy: f32, min_w: f32, min_h: f32) {
+        let (img_w, img_h) = (self.img_w, self.img_h);
+        if let Some(ann) = self.annotation_mut(id) {
+            if let AnnotationKind::SpeechBubble { x, y, w, h, .. } = &mut ann.kind {
+                *w = (ix - *x).clamp(min_w, (img_w - *x).max(min_w));
+                *h = (iy - *y).clamp(min_h, (img_h - *y).max(min_h));
+            }
+        }
+    }
+
     /// Toạ độ 8 tay cầm resize trong không gian ảnh.
     pub fn handle_points(&self) -> Option<Vec<(Handle, f32, f32)>> {
         let s = self.selection?;
@@ -1017,5 +1044,80 @@ mod tests {
         // Tay cầm vùng chọn: bắt đúng góc SE trong dung sai 10px ảnh.
         assert_eq!(st.hit_handle(305.0, 205.0, 10.0), Some(Handle::SE));
         assert_eq!(st.hit_handle(400.0, 300.0, 10.0), None);
+    }
+
+    #[test]
+    fn editor_bubble_resize_handle_and_minimum_size_clamp() {
+        let mut st = EditorState::new(800.0, 600.0);
+        let bubble = st.add_kind(AnnotationKind::SpeechBubble {
+            x: 150.0,
+            y: 120.0,
+            w: 120.0,
+            h: 60.0,
+            tail_x: 200.0,
+            tail_y: 230.0,
+            text: "Chú thích".to_string(),
+            style: BubbleStyle::Light,
+        });
+        // Góc dưới-phải (270, 180): trúng trong biên tol + 4, điểm xa thì không.
+        assert_eq!(st.hit_test_bubble_resize(270.0, 180.0, 6.0), Some(bubble));
+        assert_eq!(st.hit_test_bubble_resize(276.0, 184.0, 6.0), Some(bubble));
+        assert_eq!(st.hit_test_bubble_resize(290.0, 180.0, 6.0), None);
+        assert_eq!(st.hit_test_bubble_resize(160.0, 130.0, 6.0), None);
+        // Không có bong bóng đang chọn: không bao giờ trúng tay cầm đổi cỡ.
+        st.selected_ann_id = None;
+        assert_eq!(st.hit_test_bubble_resize(270.0, 180.0, 6.0), None);
+        st.selected_ann_id = Some(bubble);
+        // Kéo nhỏ hơn tối thiểu: kẹp đúng min_w/min_h.
+        st.resize_bubble(bubble, 160.0, 130.0, 84.0, 40.0);
+        match &st.annotation(bubble).unwrap().kind {
+            AnnotationKind::SpeechBubble { w, h, .. } => {
+                assert_eq!(*w, 84.0, "kẹp kích thước tối thiểu");
+                assert_eq!(*h, 40.0, "kẹp kích thước tối thiểu");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Kéo vượt biên ảnh: kẹp sát mép phải/dưới, không tràn khỏi ảnh.
+        st.resize_bubble(bubble, 10_000.0, 10_000.0, 84.0, 40.0);
+        match &st.annotation(bubble).unwrap().kind {
+            AnnotationKind::SpeechBubble { x, y, w, h, .. } => {
+                assert_eq!(*x + *w, 800.0, "kẹp biên phải của ảnh");
+                assert_eq!(*y + *h, 600.0, "kẹp biên dưới của ảnh");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn editor_bottom_dock_488_bar_never_overflows_small_viewport() {
+        use crate::ui::screenshot_editor::toolbar::{BAR_W, bottom_bar_height};
+        assert_eq!(BAR_W, 488.0);
+        assert_eq!(bottom_bar_height(true), 128.0);
+        assert_eq!(bottom_bar_height(false), 88.0);
+        // Màn nhỏ 1024×768, vùng chọn sát góc dưới-phải: dock lật vào trong
+        // và luôn nằm trọn trong viewport.
+        for sel in [
+            CropRect { x: 900.0, y: 700.0, w: 120.0, h: 60.0 },
+            CropRect { x: 0.0, y: 0.0, w: 1024.0, h: 768.0 },
+            CropRect { x: 500.0, y: 640.0, w: 524.0, h: 128.0 },
+        ] {
+            let (x, y) = compute_corner_anchor(
+                sel,
+                1024.0,
+                768.0,
+                BAR_W,
+                bottom_bar_height(true),
+                Corner::BottomRight,
+            );
+            assert!(x >= 4.0 && y >= 4.0, "dock không tràn mép trái/trên: ({x}, {y})");
+            assert!(
+                x + BAR_W <= 1024.0 - 4.0,
+                "dock không tràn mép phải: x={x} + {BAR_W}"
+            );
+            assert!(
+                y + bottom_bar_height(true) <= 768.0 - 4.0,
+                "dock không tràn mép dưới: y={y}"
+            );
+        }
     }
 }

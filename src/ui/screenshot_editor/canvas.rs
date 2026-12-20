@@ -322,6 +322,22 @@ pub fn build_canvas(
             })
     });
     let accent = pal.accent;
+    // Viền nhấn quanh bong bóng đang nhập chữ inline (T1) và khung chọn +
+    // tay cầm đổi cỡ góc dưới-phải của bong bóng đang chọn khi không sửa chữ (T2).
+    let bubble_rect = |id: u64| {
+        state.annotation(id).and_then(|ann| match &ann.kind {
+            AnnotationKind::SpeechBubble { x, y, w, h, .. } => {
+                Some((*x * rx, *y * ry, *w * rx, *h * ry))
+            }
+            _ => None,
+        })
+    };
+    let editing_bubble_rect = state.editing_text_id.and_then(bubble_rect);
+    let selected_bubble_rect = if state.editing_text_id.is_none() {
+        state.selected_ann_id.and_then(bubble_rect)
+    } else {
+        None
+    };
 
     gpui::canvas(
         move |_bounds, _window, _cx| {},
@@ -461,6 +477,42 @@ pub fn build_canvas(
                 fill_polygon(origin, &disc, accent, window);
                 let ring_pts = circle_points(tx, ty, 6.0, 20);
                 stroke_path(origin, &ring_pts, true, 2.0, hex(0xffffff), window);
+            }
+
+            // Bong bóng đang sửa chữ: viền nhấn mỏng màu accent quanh thân.
+            if let Some((bx, by, bw, bh)) = editing_bubble_rect {
+                if let Some(path) = rounded_rect_path(origin, bx, by, bw, bh, 10.0, false) {
+                    window.paint_path(path, accent);
+                }
+            }
+
+            // Bong bóng đang chọn (không sửa chữ): khung chọn mảnh + tay cầm
+            // vuông 9×9 đổi cỡ ở góc dưới-phải (đuôi vẫn kéo độc lập ở trên).
+            if let Some((bx, by, bw, bh)) = selected_bubble_rect {
+                stroke_path(
+                    origin,
+                    &[(bx, by), (bx + bw, by), (bx + bw, by + bh), (bx, by + bh)],
+                    true,
+                    1.5,
+                    accent,
+                    window,
+                );
+                let hs = 9.0;
+                let (hx, hy) = (bx + bw, by + bh);
+                fill_rect(origin, hx - hs * 0.5, hy - hs * 0.5, hs, hs, hex(0xffffff), window);
+                stroke_path(
+                    origin,
+                    &[
+                        (hx - hs * 0.5, hy - hs * 0.5),
+                        (hx + hs * 0.5, hy - hs * 0.5),
+                        (hx + hs * 0.5, hy + hs * 0.5),
+                        (hx - hs * 0.5, hy + hs * 0.5),
+                    ],
+                    true,
+                    1.0,
+                    accent,
+                    window,
+                );
             }
         },
     )

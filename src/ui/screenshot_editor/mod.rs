@@ -21,12 +21,11 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Render, RenderImage, ScrollDelta,
     ScrollEvent, Styled, StyledImage as _, Subscription, Window, div, img,
 };
-use gpui_component::Sizable as _;
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, Textarea, TextareaState};
 
 use crate::app::media_cache;
 use crate::app::screenshot_raster::{
-    Annotation, AnnotationKind, BubbleStyle, BlurMode, CropRect, DrawTool,
+    Annotation, AnnotationKind, BubbleStyle, BlurMode, CropRect, DrawTool, font_size,
 };
 use crate::app::{AppEvent, AppStore, ScreenshotSession};
 use crate::i18n::t;
@@ -36,7 +35,7 @@ use crate::ui::ocr_popup::{
     render_ocr_popup,
 };
 use crate::ui::screenshot_editor::state::{Corner, EditorState, Handle, compute_corner_anchor};
-use crate::ui::theme::palette;
+use crate::ui::theme::{hex, hexa, palette};
 use crate::ui::zoom::{logical, px};
 
 /// Hành động kết thúc phiên editor (nút hoặc phím tắt).
@@ -56,6 +55,7 @@ enum Drag {
     MoveSelection { start_img: (f32, f32), orig: CropRect },
     MoveAnn { id: u64, start_img: (f32, f32), orig: Annotation },
     MoveTail { id: u64 },
+    ResizeBubble { id: u64 },
     /// Đang vẽ Rect/Ellipse/Arrow/Line/Blur (draft trong state).
     DrawShape { start_img: (f32, f32) },
     /// Đang vẽ Pen/Highlighter tự do.
@@ -73,7 +73,7 @@ pub struct ScreenshotEditorView {
     bg_image: Option<Arc<RenderImage>>,
     drag: Option<Drag>,
     hover_log: Option<(f32, f32)>,
-    text_input: Option<Entity<InputState>>,
+    text_input: Option<Entity<TextareaState>>,
     text_backup: String,
     text_is_new: bool,
     text_sub: Option<Subscription>,
@@ -266,24 +266,99 @@ impl ScreenshotEditorView {
         self.text_backup = text.clone();
         self.text_is_new = is_new;
         self.state.editing_text_id = Some(id);
+        self.state.selected_ann_id = Some(id);
         let placeholder = t(lang, "Nhập chữ…", "Type text…").to_string();
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .soft_wrap(true)
+                .submit_on_enter(true)
                 .placeholder(placeholder)
-                .default_value(text)
         });
+        if !text.is_empty() {
+            input.update(cx, |s, cx| s.set_value(text.clone(), window, cx));
+        }
         self.text_sub = Some(cx.subscribe_in(
             &input,
             window,
-            |this, _input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.commit_text(window, cx);
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { shift, .. } => {
+                    if !*shift {
+                        this.commit_text(window, cx);
+                    }
                 }
+                InputEvent::Change => {
+                    let value = input.read(cx).value().to_string();
+                    this.sync_editing_text_live(value, cx);
+                }
+                _ => {}
             },
         ));
         self.text_input = Some(input.clone());
         let fh = input.focus_handle(cx);
         window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    /// Đồng bộ nội dung đang gõ vào annotation ngay lập tức; với bong bóng
+    /// thì tự mở rộng chiều cao (không co nhỏ hơn chiều cao hiện tại) khi
+    /// số dòng ước lượng vượt vùng lọt lòng `h - 2*pad`, kẹp trong ảnh.
+    fn sync_editing_text_live(&mut self, value: String, cx: &mut Context<Self>) {
+        let Some(id) = self.state.editing_text_id else {
+            return;
+        };
+        let size_level = self
+            .state
+            .annotation(id)
+            .map(|ann| ann.size_level)
+            .unwrap_or(self.state.size_level);
+        let (img_h, is_bubble) = {
+            let ann = self.state.annotation(id);
+            let bubble = ann.and_then(|a| match &a.kind {
+                AnnotationKind::SpeechBubble { x, y, w, h, .. } => {
+                    Some((*x, *y, *w, *h))
+                }
+                _ => None,
+            });
+            (self.state.img_h, bubble)
+        };
+        if let Some(ann) = self.state.annotation_mut(id) {
+            match &mut ann.kind {
+                AnnotationKind::Text { text, .. } => *text = value,
+                AnnotationKind::SpeechBubble { text, .. } => *text = value,
+                _ => {}
+            }
+        }
+        if let Some((_x, y, w, h)) = is_bubble {
+            let fs = font_size(size_level);
+            let pad_img = 10.0;
+            let inner_w = (w - pad_img * 2.0).max(fs);
+            let chars_per_line = (inner_w / (fs * 0.55)).max(1.0).floor();
+            let typed = self
+                .state
+                .annotation(id)
+                .map(|a| match &a.kind {
+                    AnnotationKind::SpeechBubble { text, .. } => text.clone(),
+                    _ => String::new(),
+                })
+                .unwrap_or_default();
+            let lines: f32 = typed
+                .split('\n')
+                .map(|line| {
+                    let n = line.chars().count() as f32;
+                    (n / chars_per_line).ceil().max(1.0)
+                })
+                .sum();
+            let needed_h = lines * fs * 1.3 + pad_img * 2.0;
+            if needed_h > h {
+                let max_h = (img_h - y).max(h);
+                if let Some(ann) = self.state.annotation_mut(id) {
+                    if let AnnotationKind::SpeechBubble { h: bh, .. } = &mut ann.kind {
+                        *bh = (*bh).max(needed_h.min(max_h));
+                    }
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -308,6 +383,8 @@ impl ScreenshotEditorView {
                 AnnotationKind::SpeechBubble { text, .. } => *text = value,
                 _ => {}
             }
+            // Giữ chọn bong bóng/chữ vừa chốt để kéo, kéo đuôi, đổi cỡ ngay.
+            self.state.selected_ann_id = Some(id);
         }
         self.text_is_new = false;
         self.text_backup.clear();
@@ -777,6 +854,12 @@ impl ScreenshotEditorView {
                         }
                     }
                 }
+                if let Some(id) = self.state.hit_test_bubble_resize(ix, iy, tol) {
+                    self.state.snapshot();
+                    self.drag = Some(Drag::ResizeBubble { id });
+                    cx.notify();
+                    return;
+                }
                 if let Some(id) = self.state.hit_test_tail(ix, iy, tol) {
                     self.state.snapshot();
                     self.state.selected_ann_id = Some(id);
@@ -858,39 +941,88 @@ impl ScreenshotEditorView {
                 self.drag = Some(Drag::DrawFree);
                 cx.notify();
             }
-            DrawTool::Text => {
-                let id = self.state.add_kind(AnnotationKind::Text {
-                    x: ix,
-                    y: iy,
-                    text: String::new(),
-                });
-                // Mở ô nhập inline ngay tại điểm nhấn (IME tiếng Việt tức thì).
-                self.open_edit_text(id, true, window, cx);
-            }
-            DrawTool::SpeechBubble => {
-                self.state.snapshot();
-                self.state.selected_ann_id = None;
-                let s = (self.state.img_w / vp_w.max(1.0)).max(0.25);
-                let bw = 210.0 * s;
-                let bh = 64.0 * s;
-                let bx = (ix + 10.0 * s).clamp(0.0, (self.state.img_w - bw).max(0.0));
-                let by = (iy - 78.0 * s).clamp(0.0, (self.state.img_h - bh).max(0.0));
-                let id = self.state.commit_kind(AnnotationKind::SpeechBubble {
-                    x: bx,
-                    y: by,
-                    w: bw,
-                    h: bh,
-                    tail_x: ix,
-                    tail_y: iy,
-                    text: String::new(),
-                    style: self.state.bubble_style,
-                });
-                self.drag = Some(Drag::BubbleDrag {
-                    id,
-                    start_img: (ix, iy),
-                    start_log: lp,
-                });
-                cx.notify();
+            DrawTool::Text | DrawTool::SpeechBubble => {
+                // Kiểu ShareX/Figma: trúng annotation sẵn có thì sửa/kéo/resize
+                // ngay; CHỈ click vùng trống mới tạo annotation mới.
+                if ev.click_count >= 2 {
+                    if let Some(id) = self.state.hit_test(ix, iy, tol) {
+                        let editable = matches!(
+                            self.state.annotation(id).map(|a| &a.kind),
+                            Some(AnnotationKind::Text { .. })
+                                | Some(AnnotationKind::SpeechBubble { .. })
+                        );
+                        if editable {
+                            self.open_edit_text(id, false, window, cx);
+                            return;
+                        }
+                    }
+                }
+                if let Some(id) = self.state.hit_test_bubble_resize(ix, iy, tol) {
+                    self.state.snapshot();
+                    self.drag = Some(Drag::ResizeBubble { id });
+                    cx.notify();
+                    return;
+                }
+                if let Some(id) = self.state.hit_test_tail(ix, iy, tol) {
+                    self.state.snapshot();
+                    self.state.selected_ann_id = Some(id);
+                    self.drag = Some(Drag::MoveTail { id });
+                    cx.notify();
+                    return;
+                }
+                if let Some(id) = self.state.hit_test(ix, iy, tol) {
+                    let editable = matches!(
+                        self.state.annotation(id).map(|a| &a.kind),
+                        Some(AnnotationKind::Text { .. })
+                            | Some(AnnotationKind::SpeechBubble { .. })
+                    );
+                    if editable {
+                        self.state.snapshot();
+                        self.state.selected_ann_id = Some(id);
+                        if let Some(orig) = self.state.annotation(id).cloned() {
+                            self.drag = Some(Drag::MoveAnn {
+                                id,
+                                start_img: (ix, iy),
+                                orig,
+                            });
+                        }
+                        cx.notify();
+                        return;
+                    }
+                }
+                if self.state.tool == DrawTool::Text {
+                    let id = self.state.add_kind(AnnotationKind::Text {
+                        x: ix,
+                        y: iy,
+                        text: String::new(),
+                    });
+                    // Mở ô nhập inline ngay tại điểm nhấn (IME tiếng Việt tức thì).
+                    self.open_edit_text(id, true, window, cx);
+                } else {
+                    self.state.snapshot();
+                    self.state.selected_ann_id = None;
+                    let s = (self.state.img_w / vp_w.max(1.0)).max(0.25);
+                    let bw = 210.0 * s;
+                    let bh = 64.0 * s;
+                    let bx = (ix + 10.0 * s).clamp(0.0, (self.state.img_w - bw).max(0.0));
+                    let by = (iy - 78.0 * s).clamp(0.0, (self.state.img_h - bh).max(0.0));
+                    let id = self.state.commit_kind(AnnotationKind::SpeechBubble {
+                        x: bx,
+                        y: by,
+                        w: bw,
+                        h: bh,
+                        tail_x: ix,
+                        tail_y: iy,
+                        text: String::new(),
+                        style: self.state.bubble_style,
+                    });
+                    self.drag = Some(Drag::BubbleDrag {
+                        id,
+                        start_img: (ix, iy),
+                        start_log: lp,
+                    });
+                    cx.notify();
+                }
             }
             DrawTool::StepNumber => {
                 self.state.selected_ann_id = None;
@@ -948,6 +1080,10 @@ impl ScreenshotEditorView {
             Drag::MoveTail { id } => {
                 self.state.set_annotation_tail(id, ix, iy);
             }
+            Drag::ResizeBubble { id } => {
+                let s = (self.state.img_w / vp_w.max(1.0)).max(0.25);
+                self.state.resize_bubble(id, ix, iy, 84.0 * s, 40.0 * s);
+            }
             Drag::DrawShape { start_img } => {
                 let (ex, ey) = match self.state.tool {
                     DrawTool::Rect | DrawTool::Ellipse if shift => {
@@ -1000,13 +1136,22 @@ impl ScreenshotEditorView {
                     let w = (ix - start_img.0).abs().max(70.0 * s);
                     let h = (iy - start_img.1).abs().max(40.0 * s);
                     if let Some(ann) = self.state.annotation_mut(id) {
-                        if let AnnotationKind::SpeechBubble { x, y, w: bw, h: bh, .. } =
-                            &mut ann.kind
+                        if let AnnotationKind::SpeechBubble {
+                            x,
+                            y,
+                            w: bw,
+                            h: bh,
+                            tail_x,
+                            tail_y,
+                            ..
+                        } = &mut ann.kind
                         {
                             *x = x0.clamp(0.0, (img_w - w).max(0.0));
                             *y = y0.clamp(0.0, (img_h - h).max(0.0));
                             *bw = w;
                             *bh = h;
+                            *tail_x = (*x + (w * 0.22).min(30.0 * s)).clamp(0.0, img_w);
+                            *tail_y = (*y + h + 26.0 * s).min(img_h);
                         }
                     }
                 }
@@ -1255,36 +1400,69 @@ impl ScreenshotEditorView {
         let id = self.state.editing_text_id?;
         let input = self.text_input.clone()?;
         let ann = self.state.annotation(id)?;
-        let (lx, ly, w_log) = match &ann.kind {
+        let rx = vp_w / self.state.img_w.max(1.0);
+        let ry = vp_h / self.state.img_h.max(1.0);
+        match &ann.kind {
+            AnnotationKind::SpeechBubble { x, y, w, h, style, .. } => {
+                let pad = 10.0 * rx;
+                let fs = font_size(ann.size_level) * rx;
+                let (_, _, ink) = canvas::bubble_colors(*style, ann.color_rgb);
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(x * rx + pad))
+                        .top(px(y * ry + pad))
+                        .w(px((w * rx - pad * 2.0).max(40.0)))
+                        .h(px((h * ry - pad * 2.0).max(24.0)))
+                        .bg(gpui::transparent_black())
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            Textarea::new(&input)
+                                .appearance(false)
+                                .bordered(false)
+                                .w_full()
+                                .h_full()
+                                .bg(gpui::transparent_black())
+                                .text_color(ink)
+                                .text_size(px(fs))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .into_any_element(),
+                )
+            }
             AnnotationKind::Text { x, y, .. } => {
-                let (a, b) = self.state.img_to_log(*x, *y, vp_w, vp_h);
-                (a, b, 260.0f32)
+                let fs = font_size(ann.size_level) * rx;
+                let w_log = 280.0f32;
+                let lx = (x * rx).clamp(4.0, (vp_w - w_log - 4.0).max(4.0));
+                let ly = (y * ry).clamp(4.0, (vp_h - 46.0).max(4.0));
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(lx))
+                        .top(px(ly))
+                        .w(px(w_log))
+                        .bg(hexa(0x000000, 0.22))
+                        .border_1()
+                        .border_color(pal.accent_border)
+                        .rounded(px(4.0))
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            Textarea::new(&input)
+                                .appearance(false)
+                                .bordered(false)
+                                .w_full()
+                                .bg(gpui::transparent_black())
+                                .text_color(hex(ann.color_rgb))
+                                .text_size(px(fs))
+                                .font_weight(FontWeight::BOLD),
+                        )
+                        .into_any_element(),
+                )
             }
-            AnnotationKind::SpeechBubble { x, y, w, .. } => {
-                let (a, b) = self.state.img_to_log(*x, *y, vp_w, vp_h);
-                (a, b, (w * (vp_w / self.state.img_w.max(1.0))).max(160.0))
-            }
-            _ => return None,
-        };
-        let lx = lx.clamp(4.0, (vp_w - w_log - 4.0).max(4.0));
-        let ly = ly.clamp(4.0, (vp_h - 46.0).max(4.0));
-        Some(
-            div()
-                .absolute()
-                .left(px(lx))
-                .top(px(ly))
-                .w(px(w_log))
-                .p(px(4.0))
-                .rounded(px(8.0))
-                .bg(pal.glass)
-                .border_1()
-                .border_color(pal.accent_border)
-                .shadow_lg()
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(Input::new(&input).small().appearance(false))
-                .into_any_element(),
-        )
+            _ => None,
+        }
     }
 
     /// Ảnh xem trước Blur/Mosaic cho canvas (cache theo annotation + vùng).

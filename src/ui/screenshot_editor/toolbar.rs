@@ -1,9 +1,9 @@
 //! Hai cụm công cụ neo theo góc phải vùng chọn (Slice S7):
 //! - Góc TRÊN-PHẢI: pill OCR (`ScanText` + "Đọc chữ"/"OCR") với hook
 //!   `ocr_busy`/`trigger_ocr` sạch cho slice OCR nối sau.
-//! - Góc DƯỚI-PHẢI: thanh kính mờ 2 hàng — 11 công cụ ShareX + Undo/Redo/
-//!   Xoá hết + 5 hành động kết thúc, hàng thuộc tính phụ (8 màu, 4 cỡ,
-//!   tuỳ chọn Blur/Step/Bubble theo ngữ cảnh).
+//! - Góc DƯỚI-PHẢI: dock kính mờ nhiều hàng trong `BAR_W` — hàng 1 gồm 11
+//!   công cụ ShareX + Undo/Redo/Xoá hết, hàng 2 thuộc tính theo ngữ cảnh
+//!   (8 màu, 4 cỡ, tuỳ chọn Blur/Step/Bubble), hàng 3 hành động kết thúc.
 //!
 //! Nút mặc định theo `shell_settings.screenshot_default_send` tô nền
 //! `pal.accent`. Mọi click đều `stop_propagation` để không vẽ nhầm xuống
@@ -25,15 +25,16 @@ use crate::ui::screenshot_editor::state::{EditorState, PRESET_COLORS, SIZE_LEVEL
 use crate::ui::theme::{Palette, hex};
 use crate::ui::zoom::px;
 
-/// Bề ngang ước lượng của thanh dưới-phải (để neo đúng góc, không cắt nút cuối).
-pub const BAR_W: f32 = 820.0;
+/// Bề ngang của dock dưới-phải (để neo đúng góc, không cắt nút cuối).
+pub const BAR_W: f32 = 488.0;
 /// Bề cao cụm OCR góc trên-phải.
 pub const OCR_W: f32 = 132.0;
 pub const OCR_H: f32 = 36.0;
 
-/// Chiều cao ước lượng thanh dưới-phải theo việc có hiện hàng thuộc tính hay không.
+/// Chiều cao dock dưới-phải theo việc có hiện hàng thuộc tính hay không
+/// (khớp đúng 3 hàng / 2 hàng + padding + divider của dock).
 pub fn bottom_bar_height(show_attr: bool) -> f32 {
-    if show_attr { 104.0 } else { 56.0 }
+    if show_attr { 128.0 } else { 88.0 }
 }
 
 /// Hàng thuộc tính phụ hiện khi đang ở công cụ vẽ hoặc đang chọn annotation.
@@ -126,8 +127,8 @@ fn tool_button(
     let tip = tool_tooltip(tool, lang);
     div()
         .id(("editor-tool", idx))
-        .w(px(30.0))
-        .h(px(32.0))
+        .w(px(28.0))
+        .h(px(30.0))
         .rounded(px(7.0))
         .flex()
         .items_center()
@@ -142,7 +143,7 @@ fn tool_button(
         .on_click(move |_, _, cx| {
             view.update(cx, |this, cx| this.set_tool(tool, cx));
         })
-        .child(icon(icon_kind, 16.0, if active { pal.accent_fg } else { pal.text2 }))
+        .child(icon(icon_kind, 15.5, if active { pal.accent_fg } else { pal.text2 }))
         .into_any_element()
 }
 
@@ -159,8 +160,8 @@ fn small_icon_button(
     let fg = if enabled { pal.text2 } else { pal.muted };
     div()
         .id(id)
-        .w(px(30.0))
-        .h(px(32.0))
+        .w(px(28.0))
+        .h(px(30.0))
         .rounded(px(7.0))
         .flex()
         .items_center()
@@ -177,7 +178,7 @@ fn small_icon_button(
                 SmallAction::Clear => this.clear_all(cx),
             });
         })
-        .child(icon(icon_kind, 16.0, fg))
+        .child(icon(icon_kind, 15.5, fg))
         .into_any_element()
 }
 
@@ -198,6 +199,7 @@ fn action_button(
     primary: bool,
     pal: Palette,
     action: FinishActionOrCancel,
+    pad_x: f32,
 ) -> gpui::AnyElement {
     let (bg, fg) = if primary {
         (pal.accent, pal.accent_ink)
@@ -206,8 +208,8 @@ fn action_button(
     };
     let mut btn = div()
         .id(id)
-        .h(px(32.0))
-        .px(px(if label.is_empty() { 7.0 } else { 8.0 }))
+        .h(px(30.0))
+        .px(px(pad_x))
         .rounded(px(7.0))
         .flex()
         .flex_row()
@@ -235,6 +237,7 @@ fn action_button(
                 .font_weight(if primary { FontWeight::BOLD } else { FontWeight::SEMIBOLD })
                 .text_color(fg)
                 .whitespace_nowrap()
+                .flex_shrink_0()
                 .child(label),
         );
     }
@@ -272,6 +275,8 @@ fn chip(
                 .text_size(px(10.5))
                 .font_weight(if active { FontWeight::BOLD } else { FontWeight::SEMIBOLD })
                 .text_color(if active { pal.accent_ink } else { pal.text2 })
+                .whitespace_nowrap()
+                .flex_shrink_0()
                 .child(label),
         )
         .into_any_element()
@@ -288,9 +293,65 @@ fn attr_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(5.0))
+        .gap(px(4.0))
         .px(px(4.0))
         .h(px(30.0));
+
+    // Ngữ cảnh: annotation đang chọn thắng phím công cụ hiện hành.
+    let selected_kind = state
+        .selected_ann_id
+        .and_then(|id| state.annotation(id))
+        .map(|a| &a.kind);
+    let is_blur_ctx = matches!(selected_kind, Some(AnnotationKind::Blur { .. }))
+        || (selected_kind.is_none() && state.tool == DrawTool::Blur);
+    let is_step_ctx = matches!(selected_kind, Some(AnnotationKind::StepNumber { .. }))
+        || (selected_kind.is_none() && state.tool == DrawTool::StepNumber);
+    let is_bubble_ctx = matches!(selected_kind, Some(AnnotationKind::SpeechBubble { .. }))
+        || (selected_kind.is_none() && state.tool == DrawTool::SpeechBubble);
+
+    // Blur không dùng màu/cỡ nét: chỉ hiện Mosaic/Làm mờ + mức độ, siêu gọn.
+    if is_blur_ctx {
+        let (cur_mode, cur_strength) = match selected_kind {
+            Some(AnnotationKind::Blur { mode, strength, .. }) => (*mode, *strength),
+            _ => (state.blur_mode, state.blur_strength),
+        };
+        let v = view.clone();
+        row = row.child(chip(
+            ("editor-blur-mode", 0),
+            "Mosaic".to_string(),
+            cur_mode == BlurMode::Mosaic,
+            pal,
+            move |_w, cx| v.update(cx, |this, cx| this.set_blur_mode(BlurMode::Mosaic, cx)),
+        ));
+        let v = view.clone();
+        row = row.child(chip(
+            ("editor-blur-mode", 1),
+            t(lang, "Làm mờ", "Blur").to_string(),
+            cur_mode == BlurMode::BoxBlur,
+            pal,
+            move |_w, cx| v.update(cx, |this, cx| this.set_blur_mode(BlurMode::BoxBlur, cx)),
+        ));
+        row = row.child(vert_sep(pal));
+        for (idx, (label_vi, label_en)) in [
+            ("Nhẹ", "Light"),
+            ("Vừa", "Medium"),
+            ("Mạnh", "Strong"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let v = view.clone();
+            let strength = idx as u8;
+            row = row.child(chip(
+                ("editor-blur-strength", idx),
+                t(lang, label_vi, label_en).to_string(),
+                cur_strength == strength,
+                pal,
+                move |_w, cx| v.update(cx, |this, cx| this.set_blur_strength(strength, cx)),
+            ));
+        }
+        return row.into_any_element();
+    }
 
     for (i, &rgb) in PRESET_COLORS.iter().enumerate() {
         let selected = state.current_color == rgb;
@@ -298,8 +359,8 @@ fn attr_row(
         row = row.child(
             div()
                 .id(("editor-color", i))
-                .w(px(16.0))
-                .h(px(16.0))
+                .w(px(15.0))
+                .h(px(15.0))
                 .rounded_full()
                 .flex_shrink_0()
                 .bg(hex(rgb))
@@ -329,60 +390,6 @@ fn attr_row(
         ));
     }
 
-    // Ngữ cảnh: annotation đang chọn thắng phím công cụ hiện hành.
-    let selected_kind = state
-        .selected_ann_id
-        .and_then(|id| state.annotation(id))
-        .map(|a| &a.kind);
-    let is_blur_ctx = matches!(selected_kind, Some(AnnotationKind::Blur { .. }))
-        || (selected_kind.is_none() && state.tool == DrawTool::Blur);
-    let is_step_ctx = matches!(selected_kind, Some(AnnotationKind::StepNumber { .. }))
-        || (selected_kind.is_none() && state.tool == DrawTool::StepNumber);
-    let is_bubble_ctx = matches!(selected_kind, Some(AnnotationKind::SpeechBubble { .. }))
-        || (selected_kind.is_none() && state.tool == DrawTool::SpeechBubble);
-
-    if is_blur_ctx {
-        row = row.child(vert_sep(pal));
-        let (cur_mode, cur_strength) = match selected_kind {
-            Some(AnnotationKind::Blur { mode, strength, .. }) => (*mode, *strength),
-            _ => (state.blur_mode, state.blur_strength),
-        };
-        let v = view.clone();
-        row = row.child(chip(
-            ("editor-blur-mode", 0),
-            "Mosaic".to_string(),
-            cur_mode == BlurMode::Mosaic,
-            pal,
-            move |_w, cx| v.update(cx, |this, cx| this.set_blur_mode(BlurMode::Mosaic, cx)),
-        ));
-        let v = view.clone();
-        row = row.child(chip(
-            ("editor-blur-mode", 1),
-            t(lang, "Làm mờ", "Blur").to_string(),
-            cur_mode == BlurMode::BoxBlur,
-            pal,
-            move |_w, cx| v.update(cx, |this, cx| this.set_blur_mode(BlurMode::BoxBlur, cx)),
-        ));
-        for (idx, (label_vi, label_en)) in [
-            ("Nhẹ", "Light"),
-            ("Vừa", "Medium"),
-            ("Mạnh", "Strong"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let v = view.clone();
-            let strength = idx as u8;
-            row = row.child(chip(
-                ("editor-blur-strength", idx),
-                t(lang, label_vi, label_en).to_string(),
-                cur_strength == strength,
-                pal,
-                move |_w, cx| v.update(cx, |this, cx| this.set_blur_strength(strength, cx)),
-            ));
-        }
-    }
-
     if is_step_ctx {
         row = row.child(vert_sep(pal));
         row = row.child(
@@ -398,6 +405,8 @@ fn attr_row(
                     div()
                         .text_size(px(11.0))
                         .font_weight(FontWeight::BOLD)
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
                         .text_color(hex(crate::app::screenshot_raster::contrast_ink_rgb(state.current_color)))
                         .child(format!("#{}", state.next_step)),
                 ),
@@ -405,7 +414,7 @@ fn attr_row(
         let v = view.clone();
         row = row.child(chip(
             ("editor-step-reset", 0),
-            t(lang, "Đặt lại 1", "Reset to 1").to_string(),
+            t(lang, "Về 1", "Reset").to_string(),
             false,
             pal,
             move |_w, cx| v.update(cx, |this, cx| this.reset_step(cx)),
@@ -441,7 +450,8 @@ fn attr_row(
     row.into_any_element()
 }
 
-/// Thanh công cụ góc dưới-phải vùng chọn (2 hàng gọn kiểu kính mờ tối).
+/// Dock công cụ góc dưới-phải vùng chọn: hàng 1 công cụ + lịch sử, hàng 2
+/// thuộc tính theo ngữ cảnh (khi hiện), hàng 3 hành động kết thúc.
 pub fn render_bottom_toolbar(
     view: Entity<ScreenshotEditorView>,
     state: &EditorState,
@@ -454,10 +464,11 @@ pub fn render_bottom_toolbar(
     let mut bar = div()
         .id("editor-bottom-toolbar")
         .w(px(BAR_W))
+        .overflow_hidden()
         .flex()
         .flex_col()
-        .gap(px(5.0))
-        .p(px(6.0))
+        .gap(px(4.0))
+        .p(px(8.0))
         .rounded(px(10.0))
         .bg(pal.glass)
         .border_1()
@@ -465,10 +476,6 @@ pub fn render_bottom_toolbar(
         .shadow_lg()
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-    if show_attr {
-        bar = bar.child(attr_row(&view, state, pal, lang));
-    }
 
     let tools: [(DrawTool, IconKind); 11] = [
         (DrawTool::Select, IconKind::MousePointer),
@@ -487,7 +494,8 @@ pub fn render_bottom_toolbar(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(2.0));
+        .gap(px(2.0))
+        .h(px(32.0));
     for (idx, (tool, icon_kind)) in tools.iter().enumerate() {
         main_row = main_row.child(tool_button(
             view.clone(),
@@ -527,11 +535,17 @@ pub fn render_bottom_toolbar(
         pal,
         SmallAction::Clear,
     ));
-    main_row = main_row.child(vert_sep(pal));
 
+    // Hàng 3: hành động kết thúc tách riêng ở đáy dock, trái/phải cân đối.
     let att_label = t(lang, "Đính kèm", "Attach").to_string();
     let send_label = t(lang, "Gửi ngay", "Send").to_string();
-    main_row = main_row.child(action_button(
+    let mut left_group = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .flex_shrink_0();
+    left_group = left_group.child(action_button(
         view.clone(),
         "editor-save",
         IconKind::Download,
@@ -540,8 +554,9 @@ pub fn render_bottom_toolbar(
         false,
         pal,
         FinishActionOrCancel::Finish(FinishAction::Save),
+        8.0,
     ));
-    main_row = main_row.child(action_button(
+    left_group = left_group.child(action_button(
         view.clone(),
         "editor-copy",
         IconKind::Copy,
@@ -550,8 +565,9 @@ pub fn render_bottom_toolbar(
         false,
         pal,
         FinishActionOrCancel::Finish(FinishAction::Copy),
+        8.0,
     ));
-    main_row = main_row.child(action_button(
+    left_group = left_group.child(action_button(
         view.clone(),
         "editor-cancel",
         IconKind::Close,
@@ -560,8 +576,15 @@ pub fn render_bottom_toolbar(
         false,
         pal,
         FinishActionOrCancel::Cancel,
+        8.0,
     ));
-    main_row = main_row.child(action_button(
+    let mut right_group = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .flex_shrink_0();
+    right_group = right_group.child(action_button(
         view.clone(),
         "editor-attach",
         IconKind::Paperclip,
@@ -570,8 +593,9 @@ pub fn render_bottom_toolbar(
         !screenshot_default_send,
         pal,
         FinishActionOrCancel::Finish(FinishAction::Attach),
+        10.0,
     ));
-    main_row = main_row.child(action_button(
+    right_group = right_group.child(action_button(
         view.clone(),
         "editor-send",
         IconKind::Send,
@@ -580,9 +604,30 @@ pub fn render_bottom_toolbar(
         screenshot_default_send,
         pal,
         FinishActionOrCancel::Finish(FinishAction::Send),
+        10.0,
     ));
+    let action_row = div()
+        .border_t_1()
+        .border_color(pal.line_soft)
+        .pt(px(5.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(left_group)
+        .child(right_group);
 
     bar = bar.child(main_row);
+    if show_attr {
+        bar = bar.child(
+            div()
+                .border_t_1()
+                .border_color(pal.line_soft)
+                .pt(px(5.0))
+                .child(attr_row(&view, state, pal, lang)),
+        );
+    }
+    bar = bar.child(action_row);
     bar.into_any_element()
 }
 
