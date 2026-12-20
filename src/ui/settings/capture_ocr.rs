@@ -128,20 +128,17 @@ impl SettingsModalView {
 
         let shot_row = |label: &'static str, combo: &str| {
             div()
-                .flex_1()
-                .min_w(px(0.0))
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(8.0))
-                .bg(pal.surface2)
-                .border_1()
-                .border_color(pal.line_soft)
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .text_size(px(12.0))
                         .text_color(pal.text2)
                         .whitespace_nowrap()
@@ -172,42 +169,77 @@ impl SettingsModalView {
             .gap(px(8.0))
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text)
+                            .whitespace_nowrap()
+                            .truncate()
+                            .child(t(
+                                lang,
+                                "Phím tắt chụp màn hình",
+                                "Screenshot shortcuts",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("set-capture-goto-hotkeys")
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text2)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3).text_color(pal.text))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.select_tab(SettingsTab::Hotkeys, cx);
+                            }))
+                            .child(icon(IconKind::Keyboard, 12.5, pal.muted))
+                            .child(t(lang, "Đổi phím tắt", "Change shortcuts")),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(12.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
                     .child(shot_row(
                         t(lang, "Chụp kèm Zalux", "Capture with Zalux"),
                         &cfg.hotkeys.screenshot_with_zalux,
                     ))
-                    .child(shot_row(
-                        t(lang, "Chụp ẩn Zalux", "Capture hiding Zalux"),
-                        &cfg.hotkeys.screenshot_hide_zalux,
-                    )),
-            )
-            .child(
-                div()
-                    .id("set-capture-goto-hotkeys")
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
-                    .bg(pal.surface2)
-                    .border_1()
-                    .border_color(pal.border)
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .flex_shrink_0()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.text2)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(pal.surface3).text_color(pal.text))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.select_tab(SettingsTab::Hotkeys, cx);
-                    }))
-                    .child(icon(IconKind::Keyboard, 12.5, pal.muted))
-                    .child(t(lang, "Đổi phím tắt", "Change shortcuts")),
+                    .child(
+                        div()
+                            .w_full()
+                            .border_t_1()
+                            .border_color(pal.line_soft)
+                            .child(shot_row(
+                                t(lang, "Chụp ẩn Zalux", "Capture hiding Zalux"),
+                                &cfg.hotkeys.screenshot_hide_zalux,
+                            )),
+                    ),
             );
 
         let left_col = div()
@@ -319,8 +351,8 @@ impl SettingsModalView {
                     pal.green,
                     t(
                         lang,
-                        "PP-OCRv5 Tiếng Việt · Đã sẵn sàng (~13 MB)",
-                        "PP-OCRv5 Vietnamese · Ready (~13 MB)",
+                        "PP-OCRv5 Tiếng Việt · Sẵn sàng",
+                        "PP-OCRv5 Vietnamese · Ready",
                     )
                     .to_string(),
                     t(
@@ -500,9 +532,13 @@ impl SettingsModalView {
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(0.0))
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(pal.text)
+                    .whitespace_nowrap()
+                    .truncate()
                     .child(engine_title),
             );
         if let Some(badge) = sha_badge {

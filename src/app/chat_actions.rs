@@ -6520,14 +6520,17 @@ pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
     .detach();
 }
 
+/// Chỉ số kết quả tìm kiếm kế tiếp với wrap-around; `None` khi chưa có kết quả.
+pub fn next_search_index(cur: usize, len: usize, delta: isize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some((cur as isize + delta).rem_euclid(len as isize) as usize)
+}
+
 pub fn chat_search_step(store: Entity<AppStore>, delta: isize, cx: &mut App) {
     let hit = store.update(cx, |s, cx| {
-        if s.chat_search_hits.is_empty() {
-            return None;
-        }
-        let cur = s.chat_search_idx as isize;
-        let len = s.chat_search_hits.len() as isize;
-        let next = (cur + delta).rem_euclid(len) as usize;
+        let next = next_search_index(s.chat_search_idx, s.chat_search_hits.len(), delta)?;
         s.chat_search_idx = next;
         cx.notify();
         s.chat_search_hits.get(next).cloned()
@@ -9063,5 +9066,20 @@ mod wire_chunk_tests {
             super::split_dropped_paths(vec![String::new(), "  ".to_string()]),
             (vec![], vec![])
         );
+    }
+}
+
+#[cfg(test)]
+mod search_index_tests {
+    use super::next_search_index;
+
+    #[test]
+    fn next_search_index_wraps_around() {
+        assert_eq!(next_search_index(0, 0, 1), None);
+        assert_eq!(next_search_index(0, 3, 1), Some(1));
+        assert_eq!(next_search_index(2, 3, 1), Some(0));
+        assert_eq!(next_search_index(0, 3, -1), Some(2));
+        assert_eq!(next_search_index(0, 1, 1), Some(0));
+        assert_eq!(next_search_index(1, 4, -1), Some(0));
     }
 }

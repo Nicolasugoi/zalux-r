@@ -3026,7 +3026,9 @@ impl ComposerView {
             ))
             // 3. Gửi tệp / thư mục (menu chọn)
             .child(self.render_attach_button(lang, pal, cx))
-            // 3b. Gửi danh thiếp
+            // 3b. Chụp màn hình (popover 2 chế độ kèm/ẩn Zalux)
+            .child(self.render_screenshot_button(lang, pal, cx))
+            // 3c. Gửi danh thiếp
             .child(tool_btn(
                 "tool-contact-card",
                 t(lang, "Gửi danh thiếp", "Send contact card"),
@@ -3036,8 +3038,6 @@ impl ComposerView {
                     chat_actions::open_send_card(store_card.clone(), cx);
                 }),
             ))
-            // 3c. Chụp màn hình (popover 2 chế độ kèm/ẩn Zalux)
-            .child(self.render_screenshot_button(lang, pal, cx))
             // 4. Định dạng tin nhắn Aa
             .child(
                 div()

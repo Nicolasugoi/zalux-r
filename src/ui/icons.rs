@@ -403,7 +403,7 @@ pub fn svg_bytes(kind: IconKind) -> &'static [u8] {
             r#"<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>"#
         ),
         IconKind::Screenshot => icon_svg!(
-            r#"<path d="M3 8V5a2 2 0 0 1 2-2h3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M21 16v3a2 2 0 0 1-2 2h-3"/><path d="M8 21H5a2 2 0 0 1-2-2v-3"/><circle cx="12" cy="12" r="3.2"/><path d="M12 5.5v2M12 16.5v2M5.5 12h2M16.5 12h2"/>"#
+            r#"<path d="M21 9.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h4.5"/><circle cx="14" cy="19" r="2"/><circle cx="19" cy="14" r="2"/><path d="M14.2 17 11.6 8.2"/><path d="M17 14.2 8.2 11.6"/>"#
         ),
         IconKind::ScanText => icon_svg!(
             r#"<path d="M3 8V5a2 2 0 0 1 2-2h3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M21 16v3a2 2 0 0 1-2 2h-3"/><path d="M8 21H5a2 2 0 0 1-2-2v-3"/><line x1="7" y1="9" x2="17" y2="9"/><line x1="7" y1="12.5" x2="14.5" y2="12.5"/><line x1="7" y1="16" x2="16" y2="16"/>"#

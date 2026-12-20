@@ -279,7 +279,7 @@ fn group_card(
     cfg: &window_state::ShellSettings,
     pal: Palette,
     recording: Option<HotkeyAction>,
-    view_entity: &Entity<SettingsModalView>,
+    store: &Entity<AppStore>,
     cx: &mut Context<SettingsModalView>,
 ) -> AnyElement {
     let mut card = div()
@@ -298,6 +298,8 @@ fn group_card(
                 .text_size(px(11.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(pal.muted)
+                .whitespace_nowrap()
+                .truncate()
                 .child(title),
         );
     for (idx, action) in actions.iter().enumerate() {
@@ -310,9 +312,7 @@ fn group_card(
         } else {
             format_combo_display(&current, cfg!(target_os = "macos"))
         };
-        let view_click = view_entity.clone();
-        let view_reset = view_entity.clone();
-        let store_reset = view_entity.read(cx).store.clone();
+        let store_reset = store.clone();
         let field = action.field_key();
         let def = action.default_combo();
         let pill_id = format!("set-hotkey-pill-{}", action.field_key());
@@ -347,7 +347,6 @@ fn group_card(
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.start_hotkey_recording(action, window, cx);
-                let _ = view_click;
             }))
             .child(display);
         if is_recording {
@@ -378,7 +377,8 @@ fn group_card(
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.text)
-                            .whitespace_normal()
+                            .whitespace_nowrap()
+                            .truncate()
                             .child(action.label(lang)),
                     )
                     .child(
@@ -424,7 +424,6 @@ fn group_card(
                     })
                     .child(icon(IconKind::RotateCw, 12.5, pal.muted)),
             );
-            let _ = view_reset;
         }
         card = card.child(row);
     }
@@ -653,7 +652,6 @@ impl SettingsModalView {
         is_wide: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let view_entity = cx.entity();
         let nav_actions: Vec<HotkeyAction> = HotkeyAction::all()
             .into_iter()
             .filter(|a| a.group() == HotkeyGroup::Navigation)
@@ -703,6 +701,7 @@ impl SettingsModalView {
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(pal.text2)
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .hover(move |s| s.bg(pal.surface3).text_color(pal.text))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -732,7 +731,7 @@ impl SettingsModalView {
             cfg,
             pal,
             recording,
-            &view_entity,
+            &self.store,
             cx,
         );
         let shot_card = group_card(
@@ -742,7 +741,7 @@ impl SettingsModalView {
             cfg,
             pal,
             recording,
-            &view_entity,
+            &self.store,
             cx,
         );
         let sys_card = group_card(
@@ -752,7 +751,7 @@ impl SettingsModalView {
             cfg,
             pal,
             recording,
-            &view_entity,
+            &self.store,
             cx,
         );
 

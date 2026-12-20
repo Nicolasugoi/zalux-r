@@ -3706,7 +3706,7 @@ impl SettingsModalView {
                             .child(
                                 div()
                                     .id("set-dl-pick")
-                                    .px(px(9.0))
+                                    .px(px(8.0))
                                     .py(px(5.0))
                                     .rounded(px(7.0))
                                     .bg(hexa(pal.accent_rgb, if pal.is_dark { 0.14 } else { 0.08 }))
@@ -3715,6 +3715,8 @@ impl SettingsModalView {
                                     .flex()
                                     .items_center()
                                     .gap(px(5.0))
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.accent_fg)
@@ -3762,6 +3764,8 @@ impl SettingsModalView {
                                         .flex()
                                         .items_center()
                                         .gap(px(4.0))
+                                        .whitespace_nowrap()
+                                        .flex_shrink_0()
                                         .text_size(px(11.5))
                                         .text_color(pal.muted)
                                         .cursor_pointer()
@@ -3783,7 +3787,7 @@ impl SettingsModalView {
                                 let pie_fg = if pal.is_dark { hex(0xa78bfa) } else { hex(0x6d28d9) };
                                 div()
                                     .id("set-open-storage")
-                                    .px(px(9.0))
+                                    .px(px(8.0))
                                     .py(px(5.0))
                                     .rounded(px(7.0))
                                     .bg(hexa(0x8b5cf6, if pal.is_dark { 0.16 } else { 0.09 }))
@@ -3792,6 +3796,8 @@ impl SettingsModalView {
                                     .flex()
                                     .items_center()
                                     .gap(px(5.0))
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pie_fg)
@@ -3860,6 +3866,8 @@ impl SettingsModalView {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.text)
+                            .whitespace_nowrap()
+                            .truncate()
                             .child(t(lang, "Đồng bộ tin nhắn từ điện thoại", "Sync messages from phone")),
                     )
                     .child(
@@ -6682,6 +6690,8 @@ impl Render for SettingsModalView {
                             .text_size(px(15.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(pal.text)
+                            .whitespace_nowrap()
+                            .truncate()
                             .child(t(lang, "Thiết lập Zalux", "Zalux Settings")),
                     ),
             )
@@ -7038,13 +7048,15 @@ impl Render for SettingsModalView {
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
                                 .child(
                                     div()
                                         .text_size(px(13.5))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(pal.text)
+                                        .whitespace_nowrap()
                                         .child(t(lang, "Thiết lập", "Settings")),
                                 )
                                 .child(pill_badge(
@@ -7083,6 +7095,7 @@ impl Render for SettingsModalView {
                                 .text_size(px(15.5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(pal.text)
+                                .whitespace_nowrap()
                                 .truncate()
                                 .child(self.tab.label(lang)),
                         )
