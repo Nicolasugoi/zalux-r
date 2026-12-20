@@ -2749,6 +2749,8 @@ pub enum AppEvent {
     FocusGlobalSearch,
     /// Bắt đầu chụp ảnh màn hình (2 chế độ: kèm hoặc ẩn cửa sổ Zalux).
     StartScreenshotCapture { exclude_zalux: bool },
+    /// Menu chuột phải ảnh trong Lightbox yêu cầu quét chữ OCR ngay (Slice S9).
+    LightboxRunOcr,
 }
 
 /// Phiên chụp màn hình đang chờ xử lý (Slice S6: đính kèm ngay; S7 mở editor overlay).

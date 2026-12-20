@@ -28,8 +28,13 @@ use crate::app::media_cache;
 use crate::app::screenshot_raster::{
     Annotation, AnnotationKind, BubbleStyle, BlurMode, CropRect, DrawTool,
 };
-use crate::app::{AppStore, ScreenshotSession};
+use crate::app::{AppEvent, AppStore, ScreenshotSession};
 use crate::i18n::t;
+use crate::system::ocr::{self, OcrCapability};
+use crate::ui::ocr_popup::{
+    OCR_POPUP_MAX_H, OcrPopupController, compute_ocr_popup_anchor, ocr_popup_width,
+    render_ocr_popup,
+};
 use crate::ui::screenshot_editor::state::{Corner, EditorState, Handle, compute_corner_anchor};
 use crate::ui::theme::palette;
 use crate::ui::zoom::{logical, px};
@@ -78,6 +83,11 @@ pub struct ScreenshotEditorView {
     finishing: bool,
     finished: bool,
     focused_once: bool,
+    /// Popup OCR dùng chung (Slice S9) + bộ đếm phiên chạy nền của nó.
+    ocr_popup: OcrPopupController,
+    ocr_seq: u64,
+    ocr_last_model_rev: u64,
+    ocr_pending_run: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -156,6 +166,9 @@ impl ScreenshotEditorView {
             }),
         );
         let _ = window;
+        // Theo dõi store để tiến độ tải mô hình OCR + tự chạy lại khi tải xong
+        // (Slice S9) re-render ngay thay vì chờ tương tác chuột tiếp theo.
+        subs.push(cx.observe(&store, |_, _, cx| cx.notify()));
 
         Self {
             store,
@@ -175,6 +188,10 @@ impl ScreenshotEditorView {
             finishing: false,
             finished: false,
             focused_once: false,
+            ocr_popup: OcrPopupController::new(),
+            ocr_seq: 0,
+            ocr_last_model_rev: 0,
+            ocr_pending_run: false,
             _subs: subs,
         }
     }
@@ -211,7 +228,24 @@ impl ScreenshotEditorView {
             return true;
         }
         let (ox, oy) = compute_corner_anchor(sel, vp_w, vp_h, toolbar::OCR_W, toolbar::OCR_H, Corner::TopRight);
-        lp.0 >= ox && lp.0 <= ox + toolbar::OCR_W && lp.1 >= oy && lp.1 <= oy + toolbar::OCR_H
+        if lp.0 >= ox && lp.0 <= ox + toolbar::OCR_W && lp.1 >= oy && lp.1 <= oy + toolbar::OCR_H {
+            return true;
+        }
+        // Popup OCR đang mở cũng là vùng "trừ" để kính lúp không đè lên và
+        // cuộn chuột trong Textarea không đổi zoom kính lúp.
+        if self.ocr_popup.is_open() {
+            let pw = ocr_popup_width(vp_w);
+            let (pxx, pyy) = compute_ocr_popup_anchor(
+                ox + toolbar::OCR_W - pw,
+                oy + toolbar::OCR_H + 8.0,
+                pw,
+                OCR_POPUP_MAX_H,
+                vp_w,
+                vp_h,
+            );
+            return lp.0 >= pxx && lp.0 <= pxx + pw && lp.1 >= pyy && lp.1 <= pyy + OCR_POPUP_MAX_H;
+        }
+        false
     }
 
     // -- Inline text --------------------------------------------------------
@@ -311,6 +345,16 @@ impl ScreenshotEditorView {
 
     /// Esc khi đang sửa chữ: huỷ sửa và khôi phục chữ cũ. Trả lời đã xử lý.
     fn handle_escape_intercept(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.ocr_popup.is_open() {
+            // Esc đóng CHỈ popup OCR (kể khi focus nằm trong Textarea của
+            // popup), không đóng cửa sổ chụp.
+            self.ocr_popup.close();
+            self.ocr_seq = self.ocr_seq.wrapping_add(1);
+            self.state.ocr_busy = false;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return true;
+        }
         if self.state.editing_text_id.is_some() {
             self.cancel_text(window, cx);
             true
@@ -431,29 +475,99 @@ impl ScreenshotEditorView {
         cx.notify();
     }
 
-    /// Hook OCR: đặt trạng thái bận + thông báo gọn; engine đọc chữ nối ở
-    /// slice sau qua đúng điểm này (`ocr_busy`/`trigger_ocr`).
+    /// Nút OCR góc trên-phải: mở popup và chạy OCR thật (đặt cờ chờ, render
+    /// tiêu thụ để có Window dựng Textarea). Bấm lại khi popup đang mở thì
+    /// đóng popup (toggle).
     pub fn trigger_ocr(&mut self, cx: &mut Context<Self>) {
-        if self.state.ocr_busy || self.state.selection.is_none() {
+        if self.state.selection.is_none() {
             return;
         }
-        self.state.ocr_busy = true;
-        let lang = self.store.read(cx).lang();
-        let msg = t(lang, "Đang đọc chữ trong vùng chọn…", "Reading text in selection…");
-        self.store.update(cx, |s, cx| {
-            s.show_toast(msg.to_string(), false, cx);
-        });
+        if self.ocr_popup.is_open() {
+            self.ocr_popup.close();
+            self.ocr_seq = self.ocr_seq.wrapping_add(1);
+            self.state.ocr_busy = false;
+            cx.notify();
+            return;
+        }
+        if self.state.ocr_busy {
+            return;
+        }
+        self.ocr_pending_run = true;
         cx.notify();
-        cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(900))
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                this.state.ocr_busy = false;
+    }
+
+    /// Chạy OCR thật trên đúng vùng chọn hiện tại: cắt vùng trên
+    /// `spawn_bg` + `spawn_blocking`, nhận diện bằng `ocr::recognize_rgba`,
+    /// mở popup dùng chung; thiếu mô hình thì mở trạng thái NeedsDownload
+    /// và tự chạy ngay khi tải xong (render theo dõi `ocr_model_rev`).
+    fn start_screenshot_ocr(&mut self, cx: &mut Context<Self>) {
+        let Some(sel) = self.state.selection else {
+            return;
+        };
+        let sel = sel.clamped(self.state.img_w, self.state.img_h);
+        if sel.w < 1.0 || sel.h < 1.0 {
+            return;
+        }
+        match ocr::capability() {
+            OcrCapability::NeedsModelDownload { size_mb } => {
+                self.state.ocr_busy = false;
+                self.ocr_popup.set_needs_download(size_mb);
                 cx.notify();
-            });
-        })
-        .detach();
+            }
+            OcrCapability::Unsupported(msg) => {
+                self.state.ocr_busy = false;
+                self.ocr_popup.set_error(msg);
+                cx.notify();
+            }
+            OcrCapability::Ready { .. } => {
+                self.state.ocr_busy = true;
+                self.ocr_popup.set_loading();
+                self.ocr_seq = self.ocr_seq.wrapping_add(1);
+                let seq = self.ocr_seq;
+                let screen = self.session.screen.clone();
+                let (bx, by, bw, bh) = sel.to_u32_bounds(screen.width, screen.height);
+                if bw == 0 || bh == 0 {
+                    self.state.ocr_busy = false;
+                    self.ocr_popup.set_error(
+                        t(
+                            self.store.read(cx).lang(),
+                            "Vùng chọn quá nhỏ để đọc chữ",
+                            "Selection is too small for OCR",
+                        )
+                        .to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                let bg_handle = crate::app::spawn_bg(async move {
+                    let cropped = tokio::task::spawn_blocking(move || {
+                        image::imageops::crop_imm(&screen.rgba, bx, by, bw, bh).to_image()
+                    })
+                    .await;
+                    match cropped {
+                        Ok(rgba) => ocr::recognize_rgba(rgba).await,
+                        Err(e) => Err(format!("Tác vụ cắt vùng chọn bị gián đoạn: {e}")),
+                    }
+                });
+                cx.spawn(async move |weak, cx| {
+                    let result = match bg_handle.await {
+                        Ok(r) => r,
+                        Err(e) => Err(format!("Tác vụ đọc chữ bị gián đoạn: {e}")),
+                    };
+                    let _ = weak.update(cx, |this, cx| {
+                        if seq == this.ocr_seq && !this.finished {
+                            this.state.ocr_busy = false;
+                            match result {
+                                Ok(res) => this.ocr_popup.set_ready(res),
+                                Err(e) => this.ocr_popup.set_error(e),
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     // -- Kết thúc phiên ------------------------------------------------------
@@ -469,6 +583,9 @@ impl ScreenshotEditorView {
             return;
         }
         self.finished = true;
+        self.ocr_popup.close();
+        self.ocr_seq = self.ocr_seq.wrapping_add(1);
+        self.state.ocr_busy = false;
         self.state.editing_text_id = None;
         self.text_input = None;
         self.text_sub = None;
@@ -995,6 +1112,17 @@ impl ScreenshotEditorView {
         if self.finished || self.state.editing_text_id.is_some() {
             return;
         }
+        if self.ocr_popup.is_open() {
+            if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                self.ocr_popup.close();
+                self.ocr_seq = self.ocr_seq.wrapping_add(1);
+                self.state.ocr_busy = false;
+                window.focus(&self.focus_handle, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
         let key = ev.keystroke.key.clone();
         let lower = key.to_ascii_lowercase();
         let mods = ev.keystroke.modifiers;
@@ -1018,7 +1146,15 @@ impl ScreenshotEditorView {
         }
 
         if lower == "escape" {
-            if self.state.selected_ann_id.is_some() {
+            if self.ocr_popup.is_open() {
+                // Esc đóng CHỈ popup OCR, không đóng cửa sổ chụp.
+                self.ocr_popup.close();
+                self.ocr_seq = self.ocr_seq.wrapping_add(1);
+                self.state.ocr_busy = false;
+                window.focus(&self.focus_handle, cx);
+                cx.stop_propagation();
+                cx.notify();
+            } else if self.state.selected_ann_id.is_some() {
                 self.state.selected_ann_id = None;
                 cx.stop_propagation();
                 cx.notify();
@@ -1242,17 +1378,34 @@ impl Render for ScreenshotEditorView {
             self.focused_once = true;
             window.focus(&self.focus_handle, cx);
         }
-        let (lang, pal, default_send, show_loupe_pref) = {
+        let (lang, pal, default_send, show_loupe_pref, ocr_rev) = {
             let s = self.store.read(cx);
             (
                 s.lang(),
                 palette(&s.shell_settings.theme),
                 s.shell_settings.screenshot_default_send,
                 s.shell_settings.screenshot_show_loupe,
+                s.ocr_model_rev,
             )
         };
         let (vp_w, vp_h) = Self::vp_dims(window);
         let view_entity = cx.entity().clone();
+
+        // Tự chạy OCR ngay khi tải mô hình xong trong lúc popup đang chờ,
+        // và tiêu thụ yêu cầu mở OCR từ nút góc trên-phải / nút Thử lại.
+        if ocr_rev != self.ocr_last_model_rev {
+            let was_waiting = self.ocr_popup.waiting_model_download;
+            self.ocr_last_model_rev = ocr_rev;
+            if was_waiting && matches!(ocr::capability(), OcrCapability::Ready { .. }) {
+                self.ocr_pending_run = true;
+            }
+        }
+        if self.ocr_pending_run {
+            self.ocr_pending_run = false;
+            if self.state.selection.is_some() {
+                self.start_screenshot_ocr(cx);
+            }
+        }
 
         let mut root = div()
             .id("screenshot-editor-root")
@@ -1415,6 +1568,81 @@ impl Render for ScreenshotEditorView {
                             self.state.ocr_busy,
                         )),
                 );
+                if self.ocr_popup.is_open() {
+                    let pw = ocr_popup_width(vp_w);
+                    let (pop_x, pop_y) = compute_ocr_popup_anchor(
+                        ox + toolbar::OCR_W - pw,
+                        oy + toolbar::OCR_H + 8.0,
+                        pw,
+                        OCR_POPUP_MAX_H,
+                        vp_w,
+                        vp_h,
+                    );
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px(pop_x))
+                            .top(px(pop_y))
+                            .child(render_ocr_popup(
+                                view_entity.clone(),
+                                &mut self.ocr_popup,
+                                self.store.clone(),
+                                pal,
+                                lang,
+                                window,
+                                cx,
+                                vp_w,
+                                false,
+                                |this, cx| {
+                                    this.ocr_popup.close();
+                                    this.ocr_seq = this.ocr_seq.wrapping_add(1);
+                                    this.state.ocr_busy = false;
+                                    cx.notify();
+                                },
+                                |this, cx| {
+                                    this.ocr_pending_run = true;
+                                    cx.notify();
+                                },
+                                |this, window, cx| {
+                                    let Some(res) = this.ocr_popup.result().cloned() else {
+                                        return;
+                                    };
+                                    let text = res.full_text;
+                                    if text.trim().is_empty() {
+                                        return;
+                                    }
+                                    let lang = this.store.read(cx).lang();
+                                    this.store.update(cx, |s, cx| {
+                                        cx.emit(AppEvent::ComposerInsertText(text.clone()));
+                                        s.show_toast(
+                                            t(
+                                                lang,
+                                                "Đã chèn chữ vào ô chat",
+                                                "Inserted text into chat",
+                                            )
+                                            .to_string(),
+                                            false,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    });
+                                    this.ocr_popup.close();
+                                    this.ocr_seq = this.ocr_seq.wrapping_add(1);
+                                    this.state.ocr_busy = false;
+                                    this.cancel_close(window, cx);
+                                },
+                                |this, cx| {
+                                    this.ocr_popup.show_bboxes =
+                                        !this.ocr_popup.show_bboxes;
+                                    cx.notify();
+                                },
+                                |this, cx| {
+                                    this.ocr_popup.waiting_model_download = true;
+                                    cx.notify();
+                                },
+                            )),
+                    );
+                }
             }
             let show_attr = toolbar::shows_attr_row(&self.state);
             let bar_h = toolbar::bottom_bar_height(show_attr);

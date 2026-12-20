@@ -216,6 +216,37 @@ pub fn delete_ocr_models_now(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
+/// Chuyển khung BGRA8 (`gpui::RenderImage`, premultiplied/straight) sang
+/// `image::RgbaImage` (RGBA8) cho engine OCR: đảo kênh B↔R, giữ alpha gốc
+/// (hoặc 255 khi alpha gốc bằng 0 để tránh pixel trong suốt bị coi là đen).
+/// Trả `None` khi bộ đệm ngắn hơn `width * height * 4` hoặc kích thước bằng 0.
+pub fn bgra_frame_to_rgba(raw: &[u8], width: u32, height: u32) -> Option<image::RgbaImage> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if raw.len() < expected {
+        return None;
+    }
+    let mut out = image::RgbaImage::new(width, height);
+    for (dst, src) in out.pixels_mut().zip(raw.chunks_exact(4)) {
+        let alpha = if src[3] == 0 { 255 } else { src[3] };
+        *dst = image::Rgba([src[2], src[1], src[0], alpha]);
+    }
+    Some(out)
+}
+
+/// Chuyển khung hình đầu tiên của `gpui::RenderImage` đã giải mã sẵn (tự khớp
+/// góc xoay `rot` vì cache/media đã xoay pixel) sang `RgbaImage` cho OCR.
+/// Gọi trên `spawn_blocking` với `Arc<RenderImage>` để luồng UI 0 copy/block.
+pub fn render_image_to_rgba(img: &gpui::RenderImage) -> Option<image::RgbaImage> {
+    let sz = img.size(0);
+    let width = sz.width.0.max(0) as u32;
+    let height = sz.height.0.max(0) as u32;
+    let raw = img.as_bytes(0)?;
+    bgra_frame_to_rgba(raw, width, height)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,5 +291,20 @@ mod tests {
         assert!(cached_result(&cache_key("img59", 90)).is_none());
         clear_cache();
         assert!(lock_cache().is_empty());
+    }
+
+    #[test]
+    fn bgra_frame_to_rgba_swaps_red_and_blue_and_rejects_short_buffer() {
+        // BGRA: pixel 1 = (B=10,G=20,R=30,A=40), pixel 2 = (B=200,G=100,R=50,A=0).
+        let raw: &[u8] = &[10, 20, 30, 40, 200, 100, 50, 0];
+        let img = bgra_frame_to_rgba(raw, 2, 1).expect("buffer đủ 2 pixel");
+        assert_eq!(img.dimensions(), (2, 1));
+        assert_eq!(img.get_pixel(0, 0).0, [30, 20, 10, 40]);
+        // Alpha gốc 0 -> ép 255 để engine OCR không coi pixel là trống/đen.
+        assert_eq!(img.get_pixel(1, 0).0, [50, 100, 200, 255]);
+        // Buffer ngắn / kích thước 0 đều bị từ chối sạch.
+        assert!(bgra_frame_to_rgba(&raw[..4], 2, 1).is_none());
+        assert!(bgra_frame_to_rgba(&[], 0, 1).is_none());
+        assert!(bgra_frame_to_rgba(raw, 2, 0).is_none());
     }
 }

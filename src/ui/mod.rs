@@ -20,6 +20,7 @@ pub mod media;
 pub mod menu;
 pub mod mobile_dock;
 pub mod modals;
+pub mod ocr_popup;
 pub mod picker;
 pub mod profile;
 pub mod rail;
@@ -263,6 +264,7 @@ impl RootShell {
                 | AppEvent::FocusComposer
                 | AppEvent::FocusChatSearch
                 | AppEvent::FocusGlobalSearch
+                | AppEvent::LightboxRunOcr
                 | AppEvent::StartScreenshotCapture { .. } => {}
             },
         ));
