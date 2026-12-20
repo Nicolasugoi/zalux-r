@@ -28,6 +28,9 @@ use crate::{i18n, message_code, reaction, system};
 /// Số tin gần nhất nạp tức thì khi mở hội thoại (khớp `api::INITIAL_HISTORY_LIMIT` = 35).
 pub const INITIAL_CHAT_LIMIT: usize = api::INITIAL_HISTORY_LIMIT as usize;
 
+/// Giới hạn hàng chờ đính kèm trong một lượt gửi (khớp `pick_file` cắt ở 50).
+const MAX_PENDING_ATTACHMENTS: usize = 50;
+
 /// Mốc thời gian Unix hiện tại (milliseconds).
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -2492,7 +2495,7 @@ pub fn send_text_now(store: Entity<AppStore>, cx: &mut App) {
     send_text_payload(store, draft, rich_styles, cx);
 }
 
-/// Đưa danh sách ảnh/tệp vào thanh preview phía trên ô soạn tin (tối đa 10 mục).
+/// Đưa danh sách ảnh/tệp vào thanh preview phía trên ô soạn tin (tối đa 50 mục, khớp `pick_file`).
 pub fn queue_pending_files(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App) {
     if paths.is_empty() || store.read(cx).is_active_group_send_locked() {
         return;
@@ -2501,11 +2504,11 @@ pub fn queue_pending_files(store: Entity<AppStore>, paths: Vec<String>, cx: &mut
         let mut added = 0usize;
         let mut skipped_dirs = 0usize;
         for path in paths {
-            if s.pending_attachments.len() >= 10 {
+            if s.pending_attachments.len() >= MAX_PENDING_ATTACHMENTS {
                 let msg = i18n::t(
                     s.lang(),
-                    "Tối đa 10 ảnh/tệp trong một lượt gửi",
-                    "Maximum 10 photos/files per send",
+                    "Tối đa 50 ảnh/tệp trong một lượt gửi",
+                    "Maximum 50 photos/files per send",
                 );
                 s.show_toast(msg, false, cx);
                 break;
@@ -2622,13 +2625,16 @@ pub fn send_pending_with_caption(
         .and_then(|m| build_group_mentions_json(caption.trim(), m));
 
     let sess_gen = store.read(cx).session_gen;
-    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<(Result<(), String>, bool)>();
+    // Kênh kết quả mang theo chính `PendingAttachment` của job để tệp gửi
+    // thất bại có thể khôi phục vào hàng chờ thay vì biến mất.
+    let (done_tx, mut done_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(PendingAttachment, Result<(), String>, bool)>();
     let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancel_bg = cancel_flag.clone();
     let tid_bg = tid.clone();
     let caption_bg = caption.clone();
     let _worker = spawn_bg(async move {
-        let mut jobs: Vec<(String, String, Option<api::PhotoGroupMeta>, bool)> =
+        let mut jobs: Vec<(PendingAttachment, String, Option<api::PhotoGroupMeta>, bool)> =
             Vec::with_capacity(items.len());
         let mut img_pos = 0usize;
         for (i, item) in items.into_iter().enumerate() {
@@ -2652,38 +2658,66 @@ pub fn send_pending_with_caption(
             } else {
                 None
             };
-            jobs.push((item.path, cap, pg, cap_attached));
+            jobs.push((item, cap, pg, cap_attached));
         }
-        // Album ảnh phải gửi tuần tự để giữ đúng thứ tự `idInGroup`; tệp thường gửi song song tối đa 3 luồng.
+        // Album ảnh phải gửi tuần tự để giữ đúng thứ tự `idInGroup`; tệp thường
+        // gửi song song tối đa 2 luồng (giãn ~80ms mỗi lần mở slot) để tránh
+        // va chạm/rate-limit khi gửi nhiều tệp cùng lúc (#194).
         if groupable_total > 1 || jobs.len() <= 1 {
-            for (path, cap, pg, cap_attached) in jobs {
+            for (item, cap, pg, cap_attached) in jobs {
                 if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                let res = api::send_file_with_options(&tid_bg, &path, &cap, pg.as_ref(), cap_mentions.as_ref()).await;
-                let _ = done_tx.send((res, cap_attached));
+                let path = item.path.clone();
+                let res = send_file_with_retry(
+                    &tid_bg,
+                    &path,
+                    &cap,
+                    pg.as_ref(),
+                    cap_mentions.as_ref(),
+                )
+                .await;
+                let _ = done_tx.send((item, res, cap_attached));
             }
         } else {
-            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
-            let mut handles = Vec::with_capacity(jobs.len());
-            for (path, cap, pg, cap_attached) in jobs {
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+            let mut handles: Vec<(PendingAttachment, tokio::task::JoinHandle<()>)> =
+                Vec::with_capacity(jobs.len());
+            for (item, cap, pg, cap_attached) in jobs {
                 let sem = sem.clone();
                 let tid_i = tid_bg.clone();
                 let tx_i = done_tx.clone();
                 let cancel_i = cancel_bg.clone();
                 let mi = cap_mentions.clone();
-                handles.push(tokio::spawn(async move {
-                    let _permit = sem.acquire_owned().await;
-                    if cancel_i.load(std::sync::atomic::Ordering::Relaxed) {
-                        return;
-                    }
-                    let res = api::send_file_with_options(&tid_i, &path, &cap, pg.as_ref(), mi.as_ref()).await;
-                    let _ = tx_i.send((res, cap_attached));
-                }));
+                let fallback = item.clone();
+                handles.push((
+                    fallback,
+                    tokio::spawn(async move {
+                        let _permit = sem.acquire_owned().await;
+                        if cancel_i.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        // Giãn nhẹ mỗi lần mở slot để các upload không dồn dập cùng lúc.
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        let res = send_file_with_retry(
+                            &tid_i,
+                            &item.path,
+                            &cap,
+                            pg.as_ref(),
+                            mi.as_ref(),
+                        )
+                        .await;
+                        let _ = tx_i.send((item, res, cap_attached));
+                    }),
+                ));
             }
-            for h in handles {
+            for (fallback, h) in handles {
                 if let Err(e) = h.await {
-                    let _ = done_tx.send((Err(format!("lỗi tác vụ gửi tệp: {e}")), false));
+                    let _ = done_tx.send((
+                        fallback,
+                        Err(format!("lỗi tác vụ gửi tệp: {e}")),
+                        false,
+                    ));
                 }
             }
         }
@@ -2691,7 +2725,12 @@ pub fn send_pending_with_caption(
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mut sent = 0usize;
+        let mut caption_sent_total = 0usize;
         let mut caption_attached = false;
+        // Tệp gửi thất bại được gom lại để khôi phục vào hàng chờ ở cuối
+        // (thay vì toast từng lỗi và làm biến mất tệp như trước #194).
+        let mut failed_items: Vec<PendingAttachment> = Vec::new();
+        let mut last_err = String::new();
         while let Some(first) = done_rx.recv().await {
             let mut batch = vec![first];
             while let Ok(more) = done_rx.try_recv() {
@@ -2703,7 +2742,7 @@ pub fn send_pending_with_caption(
                 return;
             }
             let mut batch_ok = false;
-            for (res, cap_attached) in batch {
+            for (item, res, cap_attached) in batch {
                 match res {
                     Ok(()) => {
                         if cap_attached {
@@ -2713,7 +2752,8 @@ pub fn send_pending_with_caption(
                         batch_ok = true;
                     }
                     Err(err) => {
-                        store.update(cx, |s, cx| s.show_toast(err, true, cx));
+                        last_err = err;
+                        failed_items.push(item);
                     }
                 }
             }
@@ -2757,11 +2797,50 @@ pub fn send_pending_with_caption(
                 }
             }
             if caption_sent > 0 {
-                sent += caption_sent;
+                // Không cộng vào `sent` (đếm tệp) để toast tổng kết đúng số tệp.
+                caption_sent_total += caption_sent;
                 reload_chat_async(store.clone(), tid.clone(), cx).await;
             }
         }
-        if sent > 0 {
+        if !failed_items.is_empty() {
+            // Còn đồng phiên đăng nhập hay không đã kiểm tra ở trên; kiểm tra
+            // lại ngay trong `update` trước khi khôi phục/trình toast.
+            let failed_count = failed_items.len();
+            let tid_summary = tid.clone();
+            let last_err_summary = last_err.clone();
+            store.update(cx, move |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
+                let same_thread = s.active.as_deref() == Some(tid_summary.as_str());
+                let msg = if same_thread {
+                    merge_failed_attachments(&mut s.pending_attachments, failed_items);
+                    s.sync_active_draft(now_ms());
+                    cx.notify();
+                    if s.lang().is_en() {
+                        format!(
+                            "Sent {sent}/{total} files — kept {failed_count} failed file(s) to retry: {last_err_summary}"
+                        )
+                    } else {
+                        format!(
+                            "Đã gửi {sent}/{total} tệp — giữ lại {failed_count} tệp lỗi để gửi lại: {last_err_summary}"
+                        )
+                    }
+                } else if s.lang().is_en() {
+                    // Đã chuyển hội thoại: không khôi phục vào draft của
+                    // hội thoại khác, chỉ báo rõ kết quả gửi.
+                    format!(
+                        "Sent {sent}/{total} files — {failed_count} failed file(s): {last_err_summary}"
+                    )
+                } else {
+                    format!(
+                        "Đã gửi {sent}/{total} tệp — {failed_count} tệp lỗi: {last_err_summary}"
+                    )
+                };
+                s.show_toast(msg, true, cx);
+            });
+        }
+        if sent > 0 || caption_sent_total > 0 {
             load_threads_async(store, cx).await;
         }
     })
@@ -2773,6 +2852,66 @@ pub fn send_pending_with_caption(
 /// riêng bằng tin nhắn text (wire rule của Zalo gốc).
 fn total_single_image(items: &[PendingAttachment]) -> bool {
     items.len() == 1 && items.first().is_some_and(|x| x.is_image)
+}
+
+/// Lỗi upload tạm thời có nên thử lại 1 lần sau 350ms hay không.
+/// Lỗi cứng (`file_too_large`, không đọc được/không tồn tại file...) không
+/// bao giờ retry để tránh gửi trùng; chỉ timeout/kết nối/5xx/rate-limit.
+fn is_retryable_upload_err(err: &str) -> bool {
+    let e = err.to_lowercase();
+    if e.contains("file_too_large")
+        || e.contains("không đọc được file")
+        || e.contains("không tồn tại")
+    {
+        return false;
+    }
+    e.contains("timeout")
+        || e.contains("timed out")
+        || e.contains("connection")
+        || e.contains("connect")
+        || e.contains("kết nối")
+        || e.contains("rate")
+        || e.contains("too many requests")
+        || e.contains("429")
+        || e.contains("http 5")
+        || e.contains("temporar")
+        || e.contains("mạng")
+}
+
+/// Gộp các tệp gửi thất bại trở lại hàng chờ đính kèm: bỏ qua đường dẫn đã
+/// có mặt (không trùng), giữ thứ tự hiện tại rồi tới thứ tự tệp lỗi, và
+/// không vượt quá `MAX_PENDING_ATTACHMENTS` (50).
+fn merge_failed_attachments(
+    current: &mut Vec<PendingAttachment>,
+    failed: Vec<PendingAttachment>,
+) {
+    for item in failed {
+        if current.len() >= MAX_PENDING_ATTACHMENTS {
+            break;
+        }
+        if current.iter().any(|x| x.path == item.path) {
+            continue;
+        }
+        current.push(item);
+    }
+}
+
+/// Gửi 1 tệp với 1 lần retry nhẹ (sau 350ms) nếu lỗi tạm thời.
+async fn send_file_with_retry(
+    tid: &str,
+    path: &str,
+    caption: &str,
+    photo_group: Option<&api::PhotoGroupMeta>,
+    mentions: Option<&Value>,
+) -> Result<(), String> {
+    let res = api::send_file_with_options(tid, path, caption, photo_group, mentions).await;
+    match res {
+        Err(e) if is_retryable_upload_err(&e) => {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            api::send_file_with_options(tid, path, caption, photo_group, mentions).await
+        }
+        other => other,
+    }
 }
 
 /// Giới hạn ký tự (UTF-16 code unit) của một tin nhắn text theo client Zalo
@@ -3679,17 +3818,18 @@ pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App)
             };
             jobs.push((path, pg));
         }
-        // Tệp thường không thuộc album ảnh chạy song song tối đa 3 luồng để gửi nhiều tệp nhẹ gần như tức thì.
+        // Tệp thường không thuộc album ảnh chạy song song tối đa 2 luồng (giãn
+        // ~80ms mỗi lần mở slot) để gửi nhiều tệp ổn định, tránh va chạm (#194).
         if groupable_total > 1 || jobs.len() <= 1 {
             for (path, pg) in jobs {
                 if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                let res = api::send_file_with_options(&tid_bg, &path, "", pg.as_ref(), None).await;
+                let res = send_file_with_retry(&tid_bg, &path, "", pg.as_ref(), None).await;
                 let _ = done_tx.send(res);
             }
         } else {
-            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
             let mut handles = Vec::with_capacity(jobs.len());
             for (path, pg) in jobs {
                 let sem = sem.clone();
@@ -3701,7 +3841,8 @@ pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App)
                     if cancel_i.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
                     }
-                    let res = api::send_file_with_options(&tid_i, &path, "", pg.as_ref(), None).await;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let res = send_file_with_retry(&tid_i, &path, "", pg.as_ref(), None).await;
                     let _ = tx_i.send(res);
                 }));
             }
@@ -8127,6 +8268,67 @@ mod pending_text_tests {
         assert_eq!(retry, original);
         assert!(failed.pending && !failed.failed);
         assert!(begin_retry(&mut failed, "g1", 7).is_none());
+    }
+}
+
+#[cfg(test)]
+mod multifile_send_tests {
+    use super::*;
+
+    fn att(path: &str) -> PendingAttachment {
+        PendingAttachment {
+            path: path.to_string(),
+            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            preview_url: String::new(),
+            is_image: false,
+        }
+    }
+
+    #[test]
+    fn retryable_only_for_transient_errors() {
+        // Lỗi tạm thời: thử lại 1 lần.
+        assert!(is_retryable_upload_err("upload chunk: connection reset"));
+        assert!(is_retryable_upload_err("request timeout"));
+        assert!(is_retryable_upload_err("upload chunk HTTP 503"));
+        assert!(is_retryable_upload_err("HTTP 500 Internal Server Error"));
+        assert!(is_retryable_upload_err("429 Too Many Requests"));
+        assert!(is_retryable_upload_err("lỗi kết nối mạng"));
+        assert!(is_retryable_upload_err("rate limit exceeded"));
+        // Lỗi cứng: không retry (tránh gửi trùng / vòng lặp vô ích).
+        assert!(!is_retryable_upload_err("file_too_large:123:1048576"));
+        assert!(!is_retryable_upload_err(
+            "không đọc được file: No such file or directory"
+        ));
+        assert!(!is_retryable_upload_err("tệp không tồn tại trên đĩa"));
+        assert!(!is_retryable_upload_err("gửi tệp lỗi (400): tham số không hợp lệ"));
+    }
+
+    #[test]
+    fn merge_failed_attachments_dedupes_preserves_order_and_caps_at_50() {
+        // Không trùng path, giữ thứ tự: mục đã có bị bỏ, mục mới nối cuối.
+        let mut current = vec![att("/a.jpg"), att("/b.pdf")];
+        merge_failed_attachments(
+            &mut current,
+            vec![att("/b.pdf"), att("/c.png"), att("/a.jpg"), att("/d.zip")],
+        );
+        let paths: Vec<&str> = current.iter().map(|x| x.path.as_str()).collect();
+        assert_eq!(paths, ["/a.jpg", "/b.pdf", "/c.png", "/d.zip"]);
+
+        // Trùng ngay trong danh sách lỗi cũng chỉ vào hàng chờ 1 lần.
+        let mut current = Vec::new();
+        merge_failed_attachments(&mut current, vec![att("/x.png"), att("/x.png")]);
+        assert_eq!(current.len(), 1);
+
+        // Giữ tối đa 50 mục.
+        let mut current: Vec<PendingAttachment> =
+            (0..48).map(|i| att(&format!("/f{i}.dat"))).collect();
+        merge_failed_attachments(
+            &mut current,
+            vec![att("/new1.dat"), att("/new2.dat"), att("/new3.dat")],
+        );
+        assert_eq!(current.len(), 50);
+        assert_eq!(current[48].path, "/new1.dat");
+        assert_eq!(current[49].path, "/new2.dat");
     }
 }
 

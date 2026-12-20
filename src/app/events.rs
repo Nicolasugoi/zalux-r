@@ -1726,6 +1726,21 @@ fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
 // Sự kiện hội thoại realtime (`chat-event`)
 // ---------------------------------------------------------------------------
 
+/// Có bắn desktop notification/âm báo cho tin nhắn đến này không (#197):
+/// chỉ khi là tin CỦA NGƯỜI KHÁC, app không khoá, không phải offline replay
+/// (WS `cmd 510..=529`), chưa được đọc ở thiết bị khác (`already_seen`), và
+/// là tin mới nhất của hội thoại. Tin replay/đã xem vẫn lưu DB + cập nhật
+/// danh sách/unread cục bộ như cũ, chỉ không spam thông báo lúc khởi động.
+pub(crate) fn should_notify_incoming_message(
+    mine: bool,
+    app_locked: bool,
+    is_replay: bool,
+    already_seen: bool,
+    is_latest_in_thread: bool,
+) -> bool {
+    !(mine || app_locked || is_replay || already_seen || !is_latest_in_thread)
+}
+
 pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     if !store.read(cx).logged_in {
         return;
@@ -1771,8 +1786,22 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
 
             let is_latest_in_thread = update_thread_from_message(store, &tid, &m, active, cx);
 
-            // Desktop notification + âm báo: bỏ qua tin của chính mình và hội thoại tắt thông báo.
-            if !m.mine && !store.read(cx).app_lock.locked() {
+            // Desktop notification + âm báo: bỏ qua tin của chính mình, hội
+            // thoại tắt thông báo, tin offline replay/đã xem/tin cũ không
+            // phải mới nhất của hội thoại (#197).
+            let is_replay = payload.get("replay").and_then(|v| v.as_bool()).unwrap_or(false);
+            let already_seen = payload
+                .get("already_seen")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let app_locked = store.read(cx).app_lock.locked();
+            if should_notify_incoming_message(
+                m.mine,
+                app_locked,
+                is_replay,
+                already_seen,
+                is_latest_in_thread,
+            ) {
                 let payload_is_group = payload
                     .get("is_group")
                     .and_then(|v| v.as_bool())
@@ -3472,5 +3501,28 @@ mod notification_sender_tests {
             resolve_notification_sender_name(&threads, &friends, "9999", "9999", "Khách lạ", false),
             "Khách lạ"
         );
+    }
+}
+
+#[cfg(test)]
+mod should_notify_incoming_message_tests {
+    use super::should_notify_incoming_message;
+
+    #[test]
+    fn notify_only_for_latest_unseen_live_message_from_peer() {
+        // (mine, app_locked, is_replay, already_seen, is_latest_in_thread)
+        // Tin mới duy nhất đủ điều kiện: của người khác, app mở, live,
+        // chưa xem, mới nhất hội thoại -> bắn thông báo.
+        assert!(should_notify_incoming_message(false, false, false, false, true));
+        // Tin của chính mình.
+        assert!(!should_notify_incoming_message(true, false, false, false, true));
+        // App đang khoá.
+        assert!(!should_notify_incoming_message(false, true, false, false, true));
+        // Offline replay (cmd 510..=529) lúc khởi động.
+        assert!(!should_notify_incoming_message(false, false, true, false, true));
+        // Đã đọc trên thiết bị khác.
+        assert!(!should_notify_incoming_message(false, false, false, true, true));
+        // Backfill cũ, không phải tin mới nhất của hội thoại.
+        assert!(!should_notify_incoming_message(false, false, false, false, false));
     }
 }

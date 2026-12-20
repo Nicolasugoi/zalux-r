@@ -348,8 +348,22 @@ fn write_paste_file(png: &[u8]) -> Option<std::path::PathBuf> {
 
 /// Đọc ảnh hoặc danh sách file từ clipboard (hỗ trợ Wayland `wl-paste` / `arboard`).
 pub fn read_clipboard_media() -> Option<Vec<String>> {
-    // 1. Thử đọc ảnh qua arboard trước (đa nền tảng).
     if let Ok(mut cb) = arboard::Clipboard::new() {
+        // 1. Ưu tiên danh sách tệp (`CF_HDROP` trên Windows, `file_list()` của
+        //    arboard 3.7): khi sao chép nhiều tệp từ File Explorer, clipboard
+        //    đồng thời chứa ảnh icon/thumbnail — đọc `get_image()` trước sẽ
+        //    chỉ lấy 1 ảnh, làm mất các tệp còn lại.
+        if let Ok(paths) = cb.get().file_list() {
+            let existing: Vec<String> = paths
+                .into_iter()
+                .filter(|p| p.exists())
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            if !existing.is_empty() {
+                return Some(existing);
+            }
+        }
+        // 2. Không có danh sách tệp hợp lệ mới thử ảnh qua arboard.
         if let Ok(img) = cb.get_image() {
             if let Some(rgba) =
                 image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
@@ -363,7 +377,7 @@ pub fn read_clipboard_media() -> Option<Vec<String>> {
             }
         }
     }
-    // 2. Linux Wayland/X11: kiểm tra `text/uri-list` hoặc `image/png` từ `wl-paste` / `xclip`.
+    // 3. Linux Wayland/X11: kiểm tra `text/uri-list` hoặc `image/png` từ `wl-paste` / `xclip`.
     #[cfg(target_os = "linux")]
     {
         use std::process::Command;
