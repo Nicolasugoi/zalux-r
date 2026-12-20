@@ -25,9 +25,18 @@ fn lock_cache() -> std::sync::MutexGuard<'static, VecDeque<(String, OcrResult)>>
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// Khoá cache theo ảnh gốc và góc xoay hiện tại.
+/// Khoá cache theo ảnh gốc và góc xoay hiện tại (tương thích cũ = Auto).
 pub fn cache_key(image_key: &str, rot: u32) -> String {
-    format!("{image_key}@{rot}")
+    cache_key_for_lang(image_key, rot, ocr::OcrLangChoice::Auto)
+}
+
+/// Khoá cache theo ảnh, góc xoay và lựa chọn ngôn ngữ. `Auto` giữ nguyên
+/// định dạng cũ `{image_key}@{rot}`; gói cụ thể thêm hậu tố `#{code}`.
+pub fn cache_key_for_lang(image_key: &str, rot: u32, choice: ocr::OcrLangChoice) -> String {
+    match choice {
+        ocr::OcrLangChoice::Auto => format!("{image_key}@{rot}"),
+        ocr::OcrLangChoice::Pack(p) => format!("{image_key}@{rot}#{}", p.code()),
+    }
 }
 
 /// Đọc kết quả đã cache; mục vừa đọc được đẩy lên đầu LRU (giữ sống lâu nhất).
@@ -57,22 +66,28 @@ pub fn clear_cache() {
     lock_cache().clear();
 }
 
-const OCR_TOTAL_BYTES: u64 = 4_826_518 + 8_068_048 + 2_976;
-
-fn initial_progress() -> OcrDownloadProgress {
+fn initial_progress_for(pack: ocr::OcrLangPack) -> OcrDownloadProgress {
     OcrDownloadProgress {
         file_index: 1,
         file_total: 3,
         file_name: ocr::DET_FILE.to_string(),
         downloaded_bytes: 0,
-        total_bytes: OCR_TOTAL_BYTES,
+        total_bytes: pack.download_total_bytes(),
         failed: None,
+        pack: Some(pack),
     }
 }
 
 /// Tải mô hình OCR qua HTTPS + SHA-256 trên nền, đẩy tiến độ live về
 /// `AppStore` (throttle ở tầng tải ~64KB + throttle nhẹ phía tiêu thụ).
+/// API cũ: tải gói Tiếng Việt (ViLatin).
 pub fn download_ocr_models_now(store: Entity<AppStore>, cx: &mut App) {
+    download_ocr_pack_now(store, ocr::OcrLangPack::ViLatin, cx);
+}
+
+/// Tải một gói ngôn ngữ OCR cụ thể qua HTTPS + SHA-256 trên nền, đẩy tiến
+/// độ live (kèm `pack`) về `AppStore`.
+pub fn download_ocr_pack_now(store: Entity<AppStore>, pack: ocr::OcrLangPack, cx: &mut App) {
     if store
         .read(cx)
         .ocr_download
@@ -82,13 +97,13 @@ pub fn download_ocr_models_now(store: Entity<AppStore>, cx: &mut App) {
         return;
     }
     store.update(cx, |s, cx| {
-        s.ocr_download = Some(initial_progress());
+        s.ocr_download = Some(initial_progress_for(pack));
         cx.notify();
     });
 
     let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<OcrDownloadProgress>();
     let dl_handle = spawn_bg(async move {
-        ocr::download_models(move |p| {
+        ocr::download_pack(pack, move |p| {
             let _ = prog_tx.send(p);
         })
         .await
@@ -123,17 +138,25 @@ pub fn download_ocr_models_now(store: Entity<AppStore>, cx: &mut App) {
                         s.ocr_download = None;
                         s.ocr_model_rev = s.ocr_model_rev.wrapping_add(1);
                         s.show_toast(
-                            t(
-                                lang,
-                                "Đã tải xong mô hình OCR — sẵn sàng nhận diện cục bộ",
-                                "OCR model downloaded — ready for on-device recognition",
+                            format!(
+                                "{} {} — {}",
+                                t(lang, "Đã tải xong gói OCR", "OCR pack downloaded"),
+                                pack.full_label(lang.is_en()),
+                                t(
+                                    lang,
+                                    "sẵn sàng nhận diện cục bộ",
+                                    "ready for on-device recognition",
+                                ),
                             ),
                             false,
                             cx,
                         );
                     }
                     Err(err) => {
-                        let mut progress = s.ocr_download.clone().unwrap_or_else(initial_progress);
+                        let mut progress = s
+                            .ocr_download
+                            .clone()
+                            .unwrap_or_else(|| initial_progress_for(pack));
                         progress.failed = Some(err);
                         s.ocr_download = Some(progress);
                         s.show_toast(
@@ -141,6 +164,68 @@ pub fn download_ocr_models_now(store: Entity<AppStore>, cx: &mut App) {
                                 lang,
                                 "Không tải được mô hình OCR",
                                 "Failed to download the OCR model",
+                            ),
+                            true,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+    })
+    .detach();
+}
+
+/// Xoá một gói ngôn ngữ OCR trên nền: xoá cache LRU (`clear_cache()`),
+/// tăng `ocr_model_rev` và hiện toast rõ tên gói.
+pub fn delete_ocr_pack_now(store: Entity<AppStore>, pack: ocr::OcrLangPack, cx: &mut App) {
+    if store
+        .read(cx)
+        .ocr_download
+        .as_ref()
+        .is_some_and(|p| p.failed.is_none())
+    {
+        return;
+    }
+    let handle = spawn_bg(async move {
+        tokio::task::spawn_blocking(move || ocr::delete_pack(pack))
+            .await
+            .map_err(|e| format!("Tác vụ xoá gói OCR bị gián đoạn: {e}"))?
+    });
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = match handle.await {
+            Ok(r) => r,
+            Err(e) => Err(format!("Tác vụ xoá gói OCR bị gián đoạn: {e}")),
+        };
+        cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                let lang = s.lang();
+                match result {
+                    Ok(()) => {
+                        clear_cache();
+                        s.ocr_download = None;
+                        s.ocr_model_rev = s.ocr_model_rev.wrapping_add(1);
+                        s.show_toast(
+                            format!(
+                                "{} {}",
+                                t(lang, "Đã xoá gói OCR", "OCR pack removed"),
+                                pack.full_label(lang.is_en()),
+                            ),
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        s.show_toast(
+                            format!(
+                                "{}: {err}",
+                                t(
+                                    lang,
+                                    "Không xoá được gói OCR",
+                                    "Failed to remove the OCR pack"
+                                )
                             ),
                             true,
                             cx,
@@ -261,6 +346,7 @@ mod tests {
             full_text: text.to_string(),
             engine_name: "test",
             elapsed_ms: 1,
+            low_confidence_hint: false,
         }
     }
 
@@ -268,6 +354,15 @@ mod tests {
     fn ocr_lru_cache_bounds_at_48_and_promotes_hits() {
         clear_cache();
         assert_eq!(cache_key("img1", 90), "img1@90");
+        // Auto giữ nguyên định dạng cũ; gói cụ thể thêm hậu tố #{code}.
+        assert_eq!(
+            cache_key_for_lang("img1", 90, ocr::OcrLangChoice::Auto),
+            cache_key("img1", 90)
+        );
+        assert_eq!(
+            cache_key_for_lang("img1", 90, ocr::OcrLangChoice::Pack(ocr::OcrLangPack::Korean)),
+            "img1@90#ko"
+        );
         for i in 0..60 {
             put_cached_result(cache_key(&format!("img{i}"), 0), dummy_result(&format!("t{i}")));
         }

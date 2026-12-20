@@ -880,16 +880,22 @@ impl LightboxView {
                 s.shell_settings.ocr_auto_detect_lightbox,
             )
         };
-        // Tự chạy OCR ngay khi tải mô hình xong trong lúc popup đang chờ.
+        // Tự chạy OCR ngay khi tải mô hình xong trong lúc popup đang chờ:
+        // kiểm tra đúng gói đang chờ (mặc định ViLatin) đã cài xong.
         if rev != self.ocr_last_model_rev {
             let was_waiting = self.ocr_popup.waiting_model_download;
+            let pending_pack = self
+                .ocr_popup
+                .pending_download_pack
+                .unwrap_or(ocr::OcrLangPack::ViLatin);
             self.ocr_last_model_rev = rev;
-            if was_waiting && matches!(ocr::capability(), OcrCapability::Ready { .. }) {
+            if was_waiting && ocr::is_pack_installed(pending_pack) {
                 self.ocr_pending_run = true;
             }
         }
         self.ocr_current_arc = Some(arc_img.clone());
-        let cache_key = ocr_actions::cache_key(url, rot);
+        let cache_key =
+            ocr_actions::cache_key_for_lang(url, rot, self.ocr_popup.lang_choice);
 
         // --- Auto-detect: chỉ một lần cho mỗi slide, debounce 180ms ---
         if ocr_enabled && auto_detect && self.ocr_detect_key != slide_key {
@@ -954,6 +960,16 @@ impl LightboxView {
         if !self.ocr_pending_run {
             return;
         }
+        // Gói cụ thể chưa cài -> mở NeedsDownload đúng gói đó, chờ tải xong
+        // tự quét lại (pending_download_pack + waiting_model_download).
+        if let ocr::OcrLangChoice::Pack(p) = self.ocr_popup.lang_choice {
+            if !ocr::is_pack_installed(p) {
+                self.ocr_pending_run = false;
+                self.ocr_popup.pending_download_pack = Some(p);
+                self.ocr_popup.set_needs_download(p.download_size_mb());
+                return;
+            }
+        }
         match ocr::capability() {
             OcrCapability::NeedsModelDownload { size_mb } => {
                 self.ocr_pending_run = false;
@@ -975,6 +991,7 @@ impl LightboxView {
                 let session = self.ocr_session_gen;
                 let slide_owned = slide_key.to_string();
                 let ck = cache_key.clone();
+                let ocr_choice = self.ocr_popup.lang_choice;
                 let lang = self.store.read(cx).lang();
                 let lang_err = lang;
                 let arc_run = arc_img.clone();
@@ -988,7 +1005,7 @@ impl LightboxView {
                         .ok()
                         .flatten();
                         match rgba {
-                            Some(r) => ocr::recognize_rgba(r).await,
+                            Some(r) => ocr::recognize_rgba_with_lang(r, ocr_choice).await,
                             None => Err(t(
                                 lang,
                                 "Không đọc được khung hình ảnh để quét chữ",
@@ -3757,6 +3774,23 @@ impl Render for LightboxView {
                         },
                         |this, cx| {
                             this.ocr_popup.waiting_model_download = true;
+                            cx.notify();
+                        },
+                        |this, choice, cx| {
+                            this.ocr_popup.lang_choice = choice;
+                            match choice {
+                                ocr::OcrLangChoice::Pack(p)
+                                    if !ocr::is_pack_installed(p) =>
+                                {
+                                    this.ocr_popup.pending_download_pack = Some(p);
+                                    this.ocr_popup
+                                        .set_needs_download(p.download_size_mb());
+                                }
+                                _ => {
+                                    this.ocr_popup.pending_download_pack = None;
+                                    this.ocr_pending_run = true;
+                                }
+                            }
                             cx.notify();
                         },
                     ))

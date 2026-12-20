@@ -574,7 +574,7 @@ impl ScreenshotEditorView {
     }
 
     /// Chạy OCR thật trên đúng vùng chọn hiện tại: cắt vùng trên
-    /// `spawn_bg` + `spawn_blocking`, nhận diện bằng `ocr::recognize_rgba`,
+    /// `spawn_bg` + `spawn_blocking`, nhận diện bằng `ocr::recognize_rgba_with_lang`,
     /// mở popup dùng chung; thiếu mô hình thì mở trạng thái NeedsDownload
     /// và tự chạy ngay khi tải xong (render theo dõi `ocr_model_rev`).
     fn start_screenshot_ocr(&mut self, cx: &mut Context<Self>) {
@@ -584,6 +584,17 @@ impl ScreenshotEditorView {
         let sel = sel.clamped(self.state.img_w, self.state.img_h);
         if sel.w < 1.0 || sel.h < 1.0 {
             return;
+        }
+        // Gói cụ thể chưa cài -> mở NeedsDownload đúng gói đó và chờ tải
+        // xong tự quét lại (pending_download_pack + waiting_model_download).
+        if let ocr::OcrLangChoice::Pack(p) = self.ocr_popup.lang_choice {
+            if !ocr::is_pack_installed(p) {
+                self.state.ocr_busy = false;
+                self.ocr_popup.pending_download_pack = Some(p);
+                self.ocr_popup.set_needs_download(p.download_size_mb());
+                cx.notify();
+                return;
+            }
         }
         match ocr::capability() {
             OcrCapability::NeedsModelDownload { size_mb } => {
@@ -616,13 +627,14 @@ impl ScreenshotEditorView {
                     cx.notify();
                     return;
                 }
+                let ocr_choice = self.ocr_popup.lang_choice;
                 let bg_handle = crate::app::spawn_bg(async move {
                     let cropped = tokio::task::spawn_blocking(move || {
                         image::imageops::crop_imm(&screen.rgba, bx, by, bw, bh).to_image()
                     })
                     .await;
                     match cropped {
-                        Ok(rgba) => ocr::recognize_rgba(rgba).await,
+                        Ok(rgba) => ocr::recognize_rgba_with_lang(rgba, ocr_choice).await,
                         Err(e) => Err(format!("Tác vụ cắt vùng chọn bị gián đoạn: {e}")),
                     }
                 });
@@ -1573,8 +1585,12 @@ impl Render for ScreenshotEditorView {
         // và tiêu thụ yêu cầu mở OCR từ nút góc trên-phải / nút Thử lại.
         if ocr_rev != self.ocr_last_model_rev {
             let was_waiting = self.ocr_popup.waiting_model_download;
+            let pending_pack = self
+                .ocr_popup
+                .pending_download_pack
+                .unwrap_or(ocr::OcrLangPack::ViLatin);
             self.ocr_last_model_rev = ocr_rev;
-            if was_waiting && matches!(ocr::capability(), OcrCapability::Ready { .. }) {
+            if was_waiting && ocr::is_pack_installed(pending_pack) {
                 self.ocr_pending_run = true;
             }
         }
@@ -1816,6 +1832,26 @@ impl Render for ScreenshotEditorView {
                                 },
                                 |this, cx| {
                                     this.ocr_popup.waiting_model_download = true;
+                                    cx.notify();
+                                },
+                                |this, choice, cx| {
+                                    this.ocr_popup.lang_choice = choice;
+                                    match choice {
+                                        ocr::OcrLangChoice::Pack(p)
+                                            if !ocr::is_pack_installed(p) =>
+                                        {
+                                            this.state.ocr_busy = false;
+                                            this.ocr_popup.pending_download_pack =
+                                                Some(p);
+                                            this.ocr_popup.set_needs_download(
+                                                p.download_size_mb(),
+                                            );
+                                        }
+                                        _ => {
+                                            this.ocr_popup.pending_download_pack = None;
+                                            this.ocr_pending_run = true;
+                                        }
+                                    }
                                     cx.notify();
                                 },
                             )),

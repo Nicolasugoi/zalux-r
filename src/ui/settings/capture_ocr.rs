@@ -309,14 +309,14 @@ impl SettingsModalView {
         // --- Trạng thái engine thật (S8): capability + tiến độ tải live ---
         let capability = crate::system::ocr::capability();
         let ocr_download = self.store.read(cx).ocr_download.clone();
-        let st_ocr_dl = self.store.clone();
+        let installed_packs_list = crate::system::ocr::installed_packs();
+        let installed_count = installed_packs_list.len();
         let st_ocr_del = self.store.clone();
         let st_ocr_retry = self.store.clone();
         let downloading = ocr_download
             .as_ref()
             .is_some_and(|p| p.failed.is_none());
         let failed_msg = ocr_download.as_ref().and_then(|p| p.failed.clone());
-        let is_ready = matches!(capability, crate::system::ocr::OcrCapability::Ready { .. });
 
         let (dot_color, engine_title, engine_desc): (gpui::Hsla, String, String) = if downloading {
             let p = ocr_download.as_ref().expect("đang tải");
@@ -339,41 +339,42 @@ impl SettingsModalView {
             match &capability {
                 crate::system::ocr::OcrCapability::Ready { .. } if is_macos => (
                     pal.green,
-                    t(lang, "Apple Vision · Sẵn sàng", "Apple Vision · Ready").to_string(),
+                    t(lang, "Apple Vision · Đa ngôn ngữ", "Apple Vision · Multilingual")
+                        .to_string(),
                     t(
                         lang,
-                        "vi-VN / en-US · 0 MB — engine hệ điều hành, nhận diện tức thì",
-                        "vi-VN / en-US · 0 MB — built-in OS engine, instant recognition",
+                        "Việt, Anh, Trung, Nhật, Hàn, Nga, Thái… · 0 MB — engine hệ điều hành",
+                        "Vietnamese, English, Chinese, Japanese, Korean, Russian, Thai… · 0 MB — built-in OS engine",
                     )
                     .to_string(),
                 ),
                 crate::system::ocr::OcrCapability::Ready { .. } => (
                     pal.green,
+                    format!(
+                        "PP-OCRv5 · {} {}/5 {}",
+                        t(lang, "Đã cài", "Installed"),
+                        installed_count,
+                        t(lang, "gói", "packs"),
+                    ),
                     t(
                         lang,
-                        "PP-OCRv5 Tiếng Việt · Sẵn sàng",
-                        "PP-OCRv5 Vietnamese · Ready",
-                    )
-                    .to_string(),
-                    t(
-                        lang,
-                        "vi-VN / en-US · Chạy 100% cục bộ trên máy",
-                        "vi-VN / en-US · Runs 100% locally on this machine",
+                        "Các gói đã cài sẵn sàng · Xác thực SHA-256 · Chạy 100% cục bộ trên máy",
+                        "Installed packs are ready · SHA-256 verified · Runs 100% locally on this machine",
                     )
                     .to_string(),
                 ),
-                crate::system::ocr::OcrCapability::NeedsModelDownload { .. } => (
+                crate::system::ocr::OcrCapability::NeedsModelDownload { size_mb } => (
                     pal.amber,
+                    format!(
+                        "PP-OCRv5 · {}/5 {} (~{} MB)",
+                        installed_count,
+                        t(lang, "gói", "packs"),
+                        size_mb,
+                    ),
                     t(
                         lang,
-                        "Chưa tải mô hình OCR (~13 MB)",
-                        "OCR model not downloaded (~13 MB)",
-                    )
-                    .to_string(),
-                    t(
-                        lang,
-                        "Hỗ trợ đầy đủ tiếng Việt có dấu & tiếng Anh · Xác thực SHA-256 · Chạy 100% cục bộ",
-                        "Full Vietnamese (with diacritics) & English support · SHA-256 verified · 100% local",
+                        "Chọn từng gói ngôn ngữ bên dưới · Xác thực SHA-256 · Chạy 100% cục bộ",
+                        "Pick each language pack below · SHA-256 verified · 100% local",
                     )
                     .to_string(),
                 ),
@@ -390,7 +391,7 @@ impl SettingsModalView {
             }
         };
 
-        let sha_badge = (!is_macos && is_ready && !downloading).then(|| {
+        let sha_badge = (!is_macos && !downloading).then(|| {
             div()
                 .px(px(6.0))
                 .py(px(2.0))
@@ -407,7 +408,14 @@ impl SettingsModalView {
                 .into_any_element()
         });
 
-        let progress_ratio = if downloading {
+        let failed_pack = ocr_download
+            .as_ref()
+            .and_then(|p| p.pack)
+            .unwrap_or(crate::system::ocr::OcrLangPack::ViLatin);
+        let has_inline_pack_bar = !is_macos
+            && downloading
+            && ocr_download.as_ref().is_some_and(|p| p.pack.is_some());
+        let progress_ratio = if downloading && !has_inline_pack_bar {
             ocr_download.as_ref().map(|p| {
                 (p.downloaded_bytes as f64 / p.total_bytes.max(1) as f64).clamp(0.0, 1.0) as f32
             })
@@ -438,27 +446,31 @@ impl SettingsModalView {
                     .active(move |s| s.opacity(0.86))
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        crate::app::ocr_actions::download_ocr_models_now(st_ocr_retry.clone(), cx);
+                        crate::app::ocr_actions::download_ocr_pack_now(
+                            st_ocr_retry.clone(),
+                            failed_pack,
+                            cx,
+                        );
                     })
                     .child(icon(IconKind::Download, 13.5, pal.accent_ink))
                     .child(t(lang, "Thử lại", "Retry"))
                     .into_any_element(),
             )
-        } else if is_ready && !is_macos {
+        } else if installed_count > 1 && !is_macos {
             Some(
                 div()
                     .id("set-ocr-delete")
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .rounded(px(9.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
                     .bg(pal.surface3)
                     .border_1()
                     .border_color(pal.border)
                     .text_color(pal.text2)
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .text_size(px(12.0))
+                    .gap(px(5.0))
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .whitespace_nowrap()
                     .flex_shrink_0()
@@ -469,39 +481,188 @@ impl SettingsModalView {
                         cx.stop_propagation();
                         crate::app::ocr_actions::delete_ocr_models_now(st_ocr_del.clone(), cx);
                     })
-                    .child(icon(IconKind::Trash, 13.5, pal.text2))
-                    .child(t(lang, "Xoá mô hình", "Remove model"))
-                    .into_any_element(),
-            )
-        } else if !is_ready && !is_macos {
-            Some(
-                div()
-                    .id("set-ocr-download")
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .rounded(px(9.0))
-                    .bg(pal.accent)
-                    .text_color(pal.accent_ink)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .whitespace_nowrap()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(pal.accent2))
-                    .active(move |s| s.opacity(0.86))
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        crate::app::ocr_actions::download_ocr_models_now(st_ocr_dl.clone(), cx);
-                    })
-                    .child(icon(IconKind::Download, 13.5, pal.accent_ink))
-                    .child(t(lang, "Tải mô hình (~13 MB)", "Download model (~13 MB)"))
+                    .child(icon(IconKind::Trash, 12.0, pal.text2))
+                    .child(t(lang, "Xoá tất cả gói", "Remove all packs"))
                     .into_any_element(),
             )
         } else {
             None
+        };
+
+        // Danh sách 5 gói ngôn ngữ (Linux/Windows): mỗi gói đúng 1 dòng,
+        // ngăn cách bằng border_t line_soft; macOS dùng Apple Vision sẵn.
+        let packs_list: Option<AnyElement> = if is_macos {
+            None
+        } else {
+            let mut list = div().w_full().flex().flex_col();
+            for pack in crate::system::ocr::OcrLangPack::ALL {
+                let installed = installed_packs_list.contains(&pack);
+                let this_downloading = downloading
+                    && ocr_download
+                        .as_ref()
+                        .is_some_and(|p| p.pack == Some(pack));
+                let mut main_row = div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .py(px(7.0))
+                    .child(
+                        div()
+                            .size(px(8.0))
+                            .rounded_full()
+                            .bg(if installed { pal.green } else { pal.muted })
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .whitespace_nowrap()
+                            .text_size(px(12.0))
+                            .text_color(pal.text)
+                            .child(pack.full_label(lang.is_en())),
+                    )
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .text_color(pal.muted)
+                            .child(format!("~{} MB", pack.download_size_mb())),
+                    );
+                let mut download_bar: Option<AnyElement> = None;
+                if this_downloading {
+                    let p = ocr_download.as_ref().expect("đang tải gói này");
+                    let pct = (p.downloaded_bytes as f64 / p.total_bytes.max(1) as f64)
+                        .clamp(0.0, 1.0);
+                    let pct_i = (pct * 100.0).round() as u32;
+                    main_row = main_row.child(
+                        div()
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.accent_fg)
+                            .child(format!("{}%", pct_i)),
+                    );
+                    download_bar = Some(
+                        div()
+                            .w_full()
+                            .pb(px(7.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(3.0))
+                                    .rounded_full()
+                                    .bg(pal.control_track)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(pct as f32))
+                                            .rounded_full()
+                                            .bg(pal.accent),
+                                    ),
+                            )
+                            .into_any_element(),
+                    );
+                } else if installed {
+                    let st_del_pack = self.store.clone();
+                    main_row = main_row.child(
+                        div()
+                            .id(format!("set-ocr-del-{}", pack.code()))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(pal.surface3)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text2)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.control_track))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                crate::app::ocr_actions::delete_ocr_pack_now(
+                                    st_del_pack.clone(),
+                                    pack,
+                                    cx,
+                                );
+                            })
+                            .child(icon(IconKind::Trash, 11.0, pal.text2))
+                            .child(t(lang, "Xoá", "Delete")),
+                    );
+                } else {
+                    let st_dl_pack = self.store.clone();
+                    let mut dl_btn = div()
+                        .id(format!("set-ocr-dl-{}", pack.code()))
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD);
+                    dl_btn = if downloading {
+                        dl_btn
+                            .bg(pal.surface2)
+                            .border_color(pal.border)
+                            .text_color(pal.muted)
+                    } else {
+                        dl_btn
+                            .bg(pal.accent_soft)
+                            .border_color(pal.accent_border)
+                            .text_color(pal.accent_fg)
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.border_color(pal.accent)
+                                    .bg(hexa(pal.accent_rgb, if pal.is_dark { 0.28 } else { 0.18 }))
+                            })
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                crate::app::ocr_actions::download_ocr_pack_now(
+                                    st_dl_pack.clone(),
+                                    pack,
+                                    cx,
+                                );
+                            })
+                    };
+                    main_row = main_row.child(
+                        dl_btn
+                            .child(icon(
+                                IconKind::Download,
+                                11.0,
+                                if downloading { pal.muted } else { pal.accent_fg },
+                            ))
+                            .child(t(lang, "Tải", "Download")),
+                    );
+                }
+                let mut row = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .border_t_1()
+                    .border_color(pal.line_soft)
+                    .child(main_row);
+                if let Some(bar) = download_bar {
+                    row = row.child(bar);
+                }
+                list = list.child(row);
+            }
+            Some(list.into_any_element())
         };
 
         let mut engine_card = div()
@@ -553,6 +714,9 @@ impl SettingsModalView {
                     .whitespace_normal()
                     .child(engine_desc),
             );
+        if let Some(packs) = packs_list {
+            engine_card = engine_card.child(packs);
+        }
         if let Some(ratio) = progress_ratio {
             engine_card = engine_card.child(
                 div()

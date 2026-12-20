@@ -30,6 +30,115 @@ pub struct OcrResult {
     pub full_text: String,
     pub engine_name: &'static str,
     pub elapsed_ms: u32,
+    /// Gợi ý tải thêm gói ngôn ngữ khi độ tin cậy thấp và còn gói chưa cài.
+    pub low_confidence_hint: bool,
+}
+
+/// Gói ngôn ngữ PP-OCRv5 Mobile (mỗi gói = 1 rec ONNX + 1 dict, dùng chung
+/// detector). macOS không dùng gói này (Apple Vision tự đa ngôn ngữ).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OcrLangPack {
+    #[default]
+    ViLatin,
+    CjkJa,
+    Korean,
+    Cyrillic,
+    Thai,
+}
+
+impl OcrLangPack {
+    pub const ALL: [OcrLangPack; 5] = [
+        OcrLangPack::ViLatin,
+        OcrLangPack::CjkJa,
+        OcrLangPack::Korean,
+        OcrLangPack::Cyrillic,
+        OcrLangPack::Thai,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            OcrLangPack::ViLatin => "vi",
+            OcrLangPack::CjkJa => "cjk",
+            OcrLangPack::Korean => "ko",
+            OcrLangPack::Cyrillic => "cyr",
+            OcrLangPack::Thai => "th",
+        }
+    }
+
+    pub fn short_label(self, en: bool) -> &'static str {
+        match (self, en) {
+            (OcrLangPack::ViLatin, false) => "Việt·Anh",
+            (OcrLangPack::ViLatin, true) => "Vi·En",
+            (OcrLangPack::CjkJa, false) => "Trung·Nhật",
+            (OcrLangPack::CjkJa, true) => "CJK·JP",
+            (OcrLangPack::Korean, false) => "Hàn",
+            (OcrLangPack::Korean, true) => "KR",
+            (OcrLangPack::Cyrillic, false) => "Nga",
+            (OcrLangPack::Cyrillic, true) => "Cyrillic",
+            (OcrLangPack::Thai, false) => "Thái",
+            (OcrLangPack::Thai, true) => "Thai",
+        }
+    }
+
+    pub fn full_label(self, en: bool) -> &'static str {
+        match (self, en) {
+            (OcrLangPack::ViLatin, false) => "Tiếng Việt · Anh · Latin",
+            (OcrLangPack::ViLatin, true) => "Vietnamese · English · Latin",
+            (OcrLangPack::CjkJa, false) => "Tiếng Trung · Nhật · Anh",
+            (OcrLangPack::CjkJa, true) => "Chinese · Japanese · English",
+            (OcrLangPack::Korean, false) => "Tiếng Hàn · Anh",
+            (OcrLangPack::Korean, true) => "Korean · English",
+            (OcrLangPack::Cyrillic, false) => "Tiếng Nga · Cyrillic",
+            (OcrLangPack::Cyrillic, true) => "Russian · Cyrillic",
+            (OcrLangPack::Thai, false) => "Tiếng Thái · Anh",
+            (OcrLangPack::Thai, true) => "Thai · English",
+        }
+    }
+
+    pub fn engine_name(self) -> &'static str {
+        match self {
+            OcrLangPack::ViLatin => "PP-OCRv5 Vi",
+            OcrLangPack::CjkJa => "PP-OCRv5 CJK",
+            OcrLangPack::Korean => "PP-OCRv5 KR",
+            OcrLangPack::Cyrillic => "PP-OCRv5 Cyr",
+            OcrLangPack::Thai => "PP-OCRv5 TH",
+        }
+    }
+
+    /// Dung lượng rec+dict của gói (khi detector dùng chung đã có), MB xấp xỉ.
+    pub fn extra_size_mb(self) -> u16 {
+        match self {
+            OcrLangPack::ViLatin => 8,
+            OcrLangPack::CjkJa => 17,
+            OcrLangPack::Korean => 14,
+            OcrLangPack::Cyrillic => 8,
+            OcrLangPack::Thai => 8,
+        }
+    }
+
+    /// Dung lượng cần tải thêm để cài gói: cộng ~5 MB detector nếu chưa có.
+    pub fn download_size_mb(self) -> u16 {
+        let det = det_model_file();
+        let det_present = model_dir()
+            .join(det.name)
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == det.size_bytes);
+        self.extra_size_mb() + if det_present { 0 } else { 5 }
+    }
+
+    /// Tổng byte detector+rec+dict của gói (tiến độ tải ban đầu ở tầng app).
+    pub fn download_total_bytes(self) -> u64 {
+        det_model_file().size_bytes + rec_model_file(self).size_bytes + dict_model_file(self).size_bytes
+    }
+}
+
+/// Lựa chọn ngôn ngữ khi nhận diện: tự động chọn gói tốt nhất đã cài, hoặc
+/// ép một gói cụ thể.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OcrLangChoice {
+    #[default]
+    Auto,
+    Pack(OcrLangPack),
 }
 
 /// Khả năng OCR hiện tại của hệ thống.
@@ -54,6 +163,8 @@ pub struct OcrDownloadProgress {
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
     pub failed: Option<String>,
+    /// Gói ngôn ngữ đang tải (`None` cho các luồng cũ/khởi tạo mặc định).
+    pub pack: Option<OcrLangPack>,
 }
 
 pub const DET_FILE: &str = "ppocrv5_det.onnx";
@@ -104,6 +215,156 @@ const MODEL_FILES: [ModelFile; 3] = [
     },
 ];
 
+pub const CJK_REC_FILE: &str = "ppocrv5_cjk_rec.onnx";
+pub const CJK_DICT_FILE: &str = "cjk_inference.yml";
+pub const KO_REC_FILE: &str = "ppocrv5_ko_rec.onnx";
+pub const KO_DICT_FILE: &str = "ko_inference.yml";
+pub const CYR_REC_FILE: &str = "ppocrv5_cyr_rec.onnx";
+pub const CYR_DICT_FILE: &str = "cyr_inference.yml";
+pub const TH_REC_FILE: &str = "ppocrv5_th_rec.onnx";
+pub const TH_DICT_FILE: &str = "th_inference.yml";
+
+#[allow(dead_code)]
+const CJK_REC_GITHUB: &str =
+    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/ppocrv5_cjk_rec.onnx";
+#[allow(dead_code)]
+const CJK_REC_HF: &str =
+    "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx";
+#[allow(dead_code)]
+const CJK_DICT_GITHUB: &str =
+    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/cjk_inference.yml";
+#[allow(dead_code)]
+const CJK_DICT_HF: &str =
+    "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/main/inference.yml";
+#[allow(dead_code)]
+const KO_REC_GITHUB: &str =
+    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/ppocrv5_ko_rec.onnx";
+#[allow(dead_code)]
+const KO_REC_HF: &str = "https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx";
+#[allow(dead_code)]
+const KO_DICT_GITHUB: &str =
+    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/ko_inference.yml";
+#[allow(dead_code)]
+const KO_DICT_HF: &str =
+    "https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.yml";
+#[allow(dead_code)]
+const CYR_REC_GITHUB: &str =
+    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/ppocrv5_cyr_rec.onnx";
+#[allow(dead_code)]
+const CYR_REC_HF: &str = "https://huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx";
+#[allow(dead_code)]
+const CYR_DICT_GITHUB: &str =
+    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/cyr_inference.yml";
+#[allow(dead_code)]
+const CYR_DICT_HF: &str =
+    "https://huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.yml";
+#[allow(dead_code)]
+const TH_REC_GITHUB: &str =
+    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/ppocrv5_th_rec.onnx";
+#[allow(dead_code)]
+const TH_REC_HF: &str =
+    "https://huggingface.co/PaddlePaddle/th_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx";
+#[allow(dead_code)]
+const TH_DICT_GITHUB: &str =
+    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/th_inference.yml";
+#[allow(dead_code)]
+const TH_DICT_HF: &str =
+    "https://huggingface.co/PaddlePaddle/th_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.yml";
+
+#[allow(dead_code)]
+const CJK_REC: ModelFile = ModelFile {
+    name: CJK_REC_FILE,
+    size_bytes: 16_534_782,
+    sha256: "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092",
+    urls: &[CJK_REC_GITHUB, CJK_REC_HF],
+};
+#[allow(dead_code)]
+const CJK_DICT: ModelFile = ModelFile {
+    name: CJK_DICT_FILE,
+    size_bytes: 148_345,
+    sha256: "5dfeb2777f6d0db8177d8128a8acfcf6e6276dc4ac73ea3bf0dc06d6a5e85d8e",
+    urls: &[CJK_DICT_GITHUB, CJK_DICT_HF],
+};
+#[allow(dead_code)]
+const KO_REC: ModelFile = ModelFile {
+    name: KO_REC_FILE,
+    size_bytes: 13_418_787,
+    sha256: "92f0b7785e64fc9090106a241cf4c1eb97472824558272751b88a2a4476d3a08",
+    urls: &[KO_REC_GITHUB, KO_REC_HF],
+};
+#[allow(dead_code)]
+const KO_DICT: ModelFile = ModelFile {
+    name: KO_DICT_FILE,
+    size_bytes: 96_039,
+    sha256: "f757fa1c40e99edcf27e9cce879b93eb2a51fa46f5ef39095689b8c37dd75998",
+    urls: &[KO_DICT_GITHUB, KO_DICT_HF],
+};
+#[allow(dead_code)]
+const CYR_REC: ModelFile = ModelFile {
+    name: CYR_REC_FILE,
+    size_bytes: 8_048_799,
+    sha256: "5371ee1ddaa7983cc62d0818d99e982b6804638c85e4f960d59a574094e172e5",
+    urls: &[CYR_REC_GITHUB, CYR_REC_HF],
+};
+#[allow(dead_code)]
+const CYR_DICT: ModelFile = ModelFile {
+    name: CYR_DICT_FILE,
+    size_bytes: 6_991,
+    sha256: "5c76cc91fa98410178a09f498db10050d0ec1634a660053d3005ab7be581f501",
+    urls: &[CYR_DICT_GITHUB, CYR_DICT_HF],
+};
+#[allow(dead_code)]
+const TH_REC: ModelFile = ModelFile {
+    name: TH_REC_FILE,
+    size_bytes: 7_891_015,
+    sha256: "27618be66018f8598ac0a526a593f9f1cebf794e7eded93428e8fb016e537f5f",
+    urls: &[TH_REC_GITHUB, TH_REC_HF],
+};
+#[allow(dead_code)]
+const TH_DICT: ModelFile = ModelFile {
+    name: TH_DICT_FILE,
+    size_bytes: 4_667,
+    sha256: "f6ba7fefc38ca1ff398ddafa75d67d16e0b3757c4e6c833adffee98a981766c9",
+    urls: &[TH_DICT_GITHUB, TH_DICT_HF],
+};
+
+#[allow(dead_code)]
+fn det_model_file() -> &'static ModelFile {
+    &MODEL_FILES[0]
+}
+
+#[allow(dead_code)]
+fn rec_model_file(pack: OcrLangPack) -> &'static ModelFile {
+    match pack {
+        OcrLangPack::ViLatin => &MODEL_FILES[1],
+        OcrLangPack::CjkJa => &CJK_REC,
+        OcrLangPack::Korean => &KO_REC,
+        OcrLangPack::Cyrillic => &CYR_REC,
+        OcrLangPack::Thai => &TH_REC,
+    }
+}
+
+#[allow(dead_code)]
+fn dict_model_file(pack: OcrLangPack) -> &'static ModelFile {
+    match pack {
+        OcrLangPack::ViLatin => &MODEL_FILES[2],
+        OcrLangPack::CjkJa => &CJK_DICT,
+        OcrLangPack::Korean => &KO_DICT,
+        OcrLangPack::Cyrillic => &CYR_DICT,
+        OcrLangPack::Thai => &TH_DICT,
+    }
+}
+
+#[allow(dead_code)]
+fn all_model_files() -> Vec<&'static ModelFile> {
+    let mut out = vec![det_model_file()];
+    for p in OcrLangPack::ALL {
+        out.push(rec_model_file(p));
+        out.push(dict_model_file(p));
+    }
+    out
+}
+
 /// Thư mục chứa mô hình OCR: `<shell_data_dir>/models/ocr/ppocrv5`.
 pub fn model_dir() -> std::path::PathBuf {
     crate::system::window_state::shell_data_dir()
@@ -140,8 +401,38 @@ fn file_has_expected_sha256(path: &std::path::Path, expected_hex: &str) -> bool 
     std::fs::read(path).is_ok_and(|bytes| verify_sha256_bytes(&bytes, expected_hex))
 }
 
+/// Kiểm tra một gói ngôn ngữ đã cài đủ detector+rec+dict đúng kích thước
+/// kỳ vọng chưa. macOS luôn coi như đã cài (Apple Vision đa ngôn ngữ có sẵn).
+pub fn is_pack_installed(pack: OcrLangPack) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = pack;
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let dir = model_dir();
+        [det_model_file(), rec_model_file(pack), dict_model_file(pack)]
+            .iter()
+            .all(|f| {
+                dir.join(f.name)
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == f.size_bytes)
+            })
+    }
+}
+
+/// Mọi gói ngôn ngữ đã cài (thứ tự [`OcrLangPack::ALL`], ViLatin đứng đầu).
+pub fn installed_packs() -> Vec<OcrLangPack> {
+    OcrLangPack::ALL
+        .into_iter()
+        .filter(|p| is_pack_installed(*p))
+        .collect()
+}
+
 /// Khả năng OCR hiện tại: macOS luôn sẵn sàng (Apple Vision 0 MB); các hệ
-/// điều hành khác sẵn sàng khi đủ 3 tệp mô hình đúng kích thước kỳ vọng.
+/// điều hành khác sẵn sàng khi bất kỳ gói ngôn ngữ nào đã cài (ưu tiên
+/// ViLatin nếu có, không thì gói đầu tiên trong danh sách đã cài).
 pub fn capability() -> OcrCapability {
     #[cfg(target_os = "macos")]
     {
@@ -152,19 +443,21 @@ pub fn capability() -> OcrCapability {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let dir = model_dir();
-        let ready = MODEL_FILES.iter().all(|f| {
-            dir.join(f.name)
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() == f.size_bytes)
-        });
-        if ready {
+        let installed = installed_packs();
+        if let Some(pack) = installed
+            .iter()
+            .find(|p| **p == OcrLangPack::ViLatin)
+            .or_else(|| installed.first())
+        {
             OcrCapability::Ready {
-                engine_name: "PP-OCRv5 Vi",
-                model_size_mb: 13,
+                engine_name: pack.engine_name(),
+                // Tổng dung lượng tại máy gồm detector dùng chung (~5 MB).
+                model_size_mb: pack.extra_size_mb() + 5,
             }
         } else {
-            OcrCapability::NeedsModelDownload { size_mb: 13 }
+            OcrCapability::NeedsModelDownload {
+                size_mb: OcrLangPack::ViLatin.download_size_mb(),
+            }
         }
     }
 }
@@ -180,25 +473,37 @@ pub fn clear_runtime_cache() {
     }
 }
 
-/// Tải bộ mô hình PP-OCRv5 tuần tự 3 tệp qua HTTPS, streaming + SHA-256,
+/// Tải bộ mô hình PP-OCRv5 tuần tự qua HTTPS, streaming + SHA-256,
 /// atomic rename. Trên macOS trả `Ok(())` ngay (không cần tải gì).
+/// API cũ: tương đương tải gói Tiếng Việt (ViLatin).
 pub async fn download_models<F>(on_progress: F) -> Result<(), String>
+where
+    F: Fn(OcrDownloadProgress) + Send + Sync + 'static,
+{
+    download_pack(OcrLangPack::ViLatin, on_progress).await
+}
+
+/// Tải một gói ngôn ngữ: detector dùng chung + rec + dict của gói (bỏ qua
+/// ngay tệp đã khớp SHA-256), gắn `pack: Some(pack)` vào tiến độ, xong gọi
+/// [`clear_runtime_cache`]. Trên macOS trả `Ok(())` ngay.
+pub async fn download_pack<F>(pack: OcrLangPack, on_progress: F) -> Result<(), String>
 where
     F: Fn(OcrDownloadProgress) + Send + Sync + 'static,
 {
     #[cfg(target_os = "macos")]
     {
+        let _ = pack;
         let _ = &on_progress;
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
-        download_models_onnx(on_progress).await
+        download_pack_onnx(pack, on_progress).await
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn download_models_onnx<F>(on_progress: F) -> Result<(), String>
+async fn download_pack_onnx<F>(pack: OcrLangPack, on_progress: F) -> Result<(), String>
 where
     F: Fn(OcrDownloadProgress) + Send + Sync + 'static,
 {
@@ -214,10 +519,11 @@ where
         .build()
         .map_err(|e| format!("Không khởi tạo được HTTP client: {e}"))?;
 
-    let total_files = MODEL_FILES.len() as u8;
-    let grand_total: u64 = MODEL_FILES.iter().map(|f| f.size_bytes).sum();
+    let files: [&ModelFile; 3] = [det_model_file(), rec_model_file(pack), dict_model_file(pack)];
+    let total_files = files.len() as u8;
+    let grand_total: u64 = files.iter().map(|f| f.size_bytes).sum();
     let mut completed_before: u64 = 0;
-    for (idx, file) in MODEL_FILES.iter().enumerate() {
+    for (idx, file) in files.iter().enumerate() {
         let file_index = (idx + 1) as u8;
         let dest = dir.join(file.name);
         let base = completed_before;
@@ -230,6 +536,7 @@ where
                 downloaded_bytes: overall.min(grand_total),
                 total_bytes: grand_total,
                 failed: None,
+                pack: Some(pack),
             });
         };
 
@@ -350,11 +657,28 @@ where
     Ok(())
 }
 
-/// Xoá 3 tệp mô hình (và tệp `.tmp` còn sót), giải phóng session trong RAM.
+/// Xoá riêng rec+dict của một gói (và tệp `.tmp` còn sót); nếu không còn
+/// gói nào đã cài thì xoá luôn detector dùng chung. Giải phóng cache RAM.
+pub fn delete_pack(pack: OcrLangPack) -> Result<(), String> {
+    clear_runtime_cache();
+    let dir = model_dir();
+    for file in [rec_model_file(pack), dict_model_file(pack)] {
+        let _ = std::fs::remove_file(dir.join(file.name));
+        let _ = std::fs::remove_file(dir.join(format!("{}.tmp", file.name)));
+    }
+    if installed_packs().is_empty() {
+        let det = det_model_file();
+        let _ = std::fs::remove_file(dir.join(det.name));
+        let _ = std::fs::remove_file(dir.join(format!("{}.tmp", det.name)));
+    }
+    Ok(())
+}
+
+/// Xoá toàn bộ mô hình mọi gói + detector (API cũ), giải phóng cache RAM.
 pub fn delete_models() -> Result<(), String> {
     clear_runtime_cache();
     let dir = model_dir();
-    for file in MODEL_FILES.iter() {
+    for file in all_model_files() {
         let _ = std::fs::remove_file(dir.join(file.name));
         let _ = std::fs::remove_file(dir.join(format!("{}.tmp", file.name)));
     }
@@ -387,23 +711,34 @@ pub async fn detect_has_text(rgba: image::RgbaImage) -> Result<bool, String> {
 }
 
 /// Nhận diện đầy đủ một ảnh RGBA. Chạy hoàn toàn trên `spawn_blocking`.
+/// API cũ: tương đương [`recognize_rgba_with_lang`] với [`OcrLangChoice::Auto`].
 pub async fn recognize_rgba(rgba: image::RgbaImage) -> Result<OcrResult, String> {
+    recognize_rgba_with_lang(rgba, OcrLangChoice::Auto).await
+}
+
+/// Nhận diện đầy đủ một ảnh RGBA theo lựa chọn ngôn ngữ. Chạy hoàn toàn
+/// trên `spawn_blocking` để không chặn luồng UI.
+pub async fn recognize_rgba_with_lang(
+    rgba: image::RgbaImage,
+    choice: OcrLangChoice,
+) -> Result<OcrResult, String> {
     tokio::task::spawn_blocking(move || -> Result<OcrResult, String> {
         let started = Instant::now();
         #[cfg(target_os = "macos")]
         {
-            let mut lines = recognize_macos(&rgba, true)?;
+            let mut lines = recognize_macos_with_lang(&rgba, true, choice)?;
             let full_text = sort_and_join_ocr_lines(&mut lines);
             Ok(OcrResult {
                 lines,
                 full_text,
                 engine_name: "Apple Vision",
                 elapsed_ms: u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
+                low_confidence_hint: false,
             })
         }
         #[cfg(not(target_os = "macos"))]
         {
-            recognize_onnx(&rgba, started)
+            recognize_onnx_with_lang(&rgba, started, choice)
         }
     })
     .await
@@ -419,6 +754,41 @@ pub fn parse_vi_dict(content: &str) -> Vec<String> {
     let mut out = Vec::with_capacity(content.lines().count() + 2);
     out.push("<blank>".to_string());
     out.extend(content.lines().map(ToString::to_string));
+    out.push(" ".to_string());
+    out
+}
+
+/// Đọc `character_dict:` từ `inference.yml` của Paddle bằng parser thuần
+/// Rust (không thêm crate YAML): mọi dòng tiếp theo bắt đầu bằng `"  - "`
+/// (dừng ngay khi gặp dòng không bắt đầu như vậy); entry bọc nháy đơn thì
+/// bỏ nháy và gấp `''` thành `'`. Bọc `"<blank>"` đầu và `" "` cuối giống
+/// [`parse_vi_dict`] để khớp output dimension `C` của ONNX.
+pub fn parse_paddle_yml_dict(content: &str) -> Vec<String> {
+    let mut entries: Vec<String> = Vec::new();
+    let mut lines = content.lines();
+    let mut in_dict = false;
+    for line in lines.by_ref() {
+        if line.trim().contains("character_dict:") {
+            in_dict = true;
+            break;
+        }
+    }
+    if in_dict {
+        for line in lines {
+            if !line.starts_with("  - ") {
+                break;
+            }
+            let v = &line[4..];
+            if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+                entries.push(v[1..v.len() - 1].replace("''", "'"));
+            } else {
+                entries.push(v.to_string());
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(entries.len() + 2);
+    out.push("<blank>".to_string());
+    out.extend(entries);
     out.push(" ".to_string());
     out
 }
@@ -647,6 +1017,15 @@ pub fn vision_rect_to_top_left(x: f64, y: f64, w: f64, h: f64) -> (f32, f32, f32
 
 #[cfg(target_os = "macos")]
 fn recognize_macos(rgba: &image::RgbaImage, accurate: bool) -> Result<Vec<OcrLine>, String> {
+    recognize_macos_with_lang(rgba, accurate, OcrLangChoice::Auto)
+}
+
+#[cfg(target_os = "macos")]
+fn recognize_macos_with_lang(
+    rgba: &image::RgbaImage,
+    accurate: bool,
+    choice: OcrLangChoice,
+) -> Result<Vec<OcrLine>, String> {
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::AnyObject;
     use objc2::AnyThread as _;
@@ -679,10 +1058,24 @@ fn recognize_macos(rgba: &image::RgbaImage, accurate: bool) -> Result<Vec<OcrLin
         });
         if accurate {
             request.setUsesLanguageCorrection(true);
-            let langs = NSArray::from_retained_slice(&[
-                NSString::from_str("vi-VN"),
-                NSString::from_str("en-US"),
-            ]);
+            // Chỉ dùng các method đã kiểm chứng sẵn trong file này:
+            // setUsesLanguageCorrection / setRecognitionLanguages /
+            // NSArray::from_retained_slice / NSString::from_str.
+            let codes: &[&str] = match choice {
+                OcrLangChoice::Auto => &[
+                    "vi-VN", "en-US", "zh-Hans", "zh-Hant", "ja-JP", "ko-KR", "ru-RU",
+                    "th-TH", "fr-FR", "de-DE", "es-ES",
+                ],
+                OcrLangChoice::Pack(OcrLangPack::ViLatin) => &["vi-VN", "en-US"],
+                OcrLangChoice::Pack(OcrLangPack::CjkJa) => {
+                    &["zh-Hans", "zh-Hant", "ja-JP", "en-US"]
+                }
+                OcrLangChoice::Pack(OcrLangPack::Korean) => &["ko-KR", "en-US"],
+                OcrLangChoice::Pack(OcrLangPack::Cyrillic) => &["ru-RU", "uk-UA", "en-US"],
+                OcrLangChoice::Pack(OcrLangPack::Thai) => &["th-TH", "en-US"],
+            };
+            let lang_strs: Vec<_> = codes.iter().map(|c| NSString::from_str(c)).collect();
+            let langs = NSArray::from_retained_slice(&lang_strs);
             request.setRecognitionLanguages(&langs);
         }
 
@@ -760,10 +1153,13 @@ fn load_static_onnx(
 struct OcrRuntimeCache {
     det_640: Option<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>>,
     det_960: Option<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>>,
-    rec_320: Option<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>>,
-    rec_640: Option<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>>,
-    rec_1280: Option<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>>,
-    chars: Option<Vec<String>>,
+    /// Rec model theo (gói, bề ngang bucket) — tối đa vài gói trong RAM.
+    rec_models: std::collections::HashMap<
+        (OcrLangPack, usize),
+        std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>,
+    >,
+    /// Character dict đã parse theo gói.
+    chars_by_pack: std::collections::HashMap<OcrLangPack, Vec<String>>,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -793,37 +1189,40 @@ fn det_model(size: usize) -> Result<std::sync::Arc<tract_onnx::prelude::TypedRun
 }
 
 #[cfg(not(target_os = "macos"))]
-fn rec_model(bucket_w: usize) -> Result<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>, String> {
+fn rec_model(
+    pack: OcrLangPack,
+    bucket_w: usize,
+) -> Result<std::sync::Arc<tract_onnx::prelude::TypedRunnableModel>, String> {
     let mut g = runtime_cache()
         .lock()
         .map_err(|e| format!("Khoá cache OCR bị lỗi: {e}"))?;
-    let slot = match bucket_w {
-        320 => &mut g.rec_320,
-        640 => &mut g.rec_640,
-        _ => &mut g.rec_1280,
-    };
-    if let Some(m) = slot.as_ref() {
+    if let Some(m) = g.rec_models.get(&(pack, bucket_w)) {
         return Ok(std::sync::Arc::clone(m));
     }
-    let path = model_dir().join(REC_FILE);
+    let path = model_dir().join(rec_model_file(pack).name);
     let model = load_static_onnx(&path, &[1, 3, 48, bucket_w])?;
-    *slot = Some(std::sync::Arc::clone(&model));
+    g.rec_models
+        .insert((pack, bucket_w), std::sync::Arc::clone(&model));
     Ok(model)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn ocr_chars() -> Result<Vec<String>, String> {
+fn ocr_chars(pack: OcrLangPack) -> Result<Vec<String>, String> {
     let mut g = runtime_cache()
         .lock()
         .map_err(|e| format!("Khoá cache OCR bị lỗi: {e}"))?;
-    if let Some(chars) = g.chars.as_ref() {
+    if let Some(chars) = g.chars_by_pack.get(&pack) {
         return Ok(chars.clone());
     }
-    let path = model_dir().join(DICT_FILE);
+    let path = model_dir().join(dict_model_file(pack).name);
     let content = std::fs::read_to_string(&path)
         .map_err(|e| format!("Không đọc được {}: {e}", path.display()))?;
-    let chars = parse_vi_dict(&content);
-    g.chars = Some(chars.clone());
+    let chars = if pack == OcrLangPack::ViLatin {
+        parse_vi_dict(&content)
+    } else {
+        parse_paddle_yml_dict(&content)
+    };
+    g.chars_by_pack.insert(pack, chars.clone());
     Ok(chars)
 }
 
@@ -943,6 +1342,7 @@ fn recognize_box(
     rgba: &image::RgbaImage,
     bbox: (f32, f32, f32, f32),
     chars: &[String],
+    pack: OcrLangPack,
 ) -> Option<(String, f32)> {
     use tract_onnx::prelude::*;
     let (img_w, img_h) = (rgba.width() as i32, rgba.height() as i32);
@@ -985,7 +1385,7 @@ fn recognize_box(
             }
         }
     }
-    let model = rec_model(bucket_w).ok()?;
+    let model = rec_model(pack, bucket_w).ok()?;
     let input = tract_onnx::prelude::Tensor::from_shape(&[1, 3, 48, bucket_w], &data).ok()?;
     let outputs = model.run(tvec![input.into_tvalue()]).ok()?;
     let out = outputs.first()?;
@@ -1001,17 +1401,16 @@ fn recognize_box(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn recognize_onnx(rgba: &image::RgbaImage, started: Instant) -> Result<OcrResult, String> {
-    if !matches!(capability(), OcrCapability::Ready { .. }) {
-        return Err("Chưa tải mô hình OCR — hãy tải trong Cài đặt > Chụp & OCR".to_string());
-    }
-    let chars = ocr_chars()?;
-    let mut boxes = det_run(rgba, 960, 0.50)?;
-    sort_pixel_boxes(&mut boxes);
+fn recognize_boxes_with_pack(
+    rgba: &image::RgbaImage,
+    boxes: &[(f32, f32, f32, f32)],
+    pack: OcrLangPack,
+) -> Result<Vec<OcrLine>, String> {
+    let chars = ocr_chars(pack)?;
     let (img_w, img_h) = (rgba.width().max(1) as f32, rgba.height().max(1) as f32);
     let mut lines: Vec<OcrLine> = Vec::new();
-    for bbox in boxes {
-        let Some((text, confidence)) = recognize_box(rgba, bbox, &chars) else {
+    for &bbox in boxes {
+        let Some((text, confidence)) = recognize_box(rgba, bbox, &chars, pack) else {
             continue;
         };
         if text.trim().is_empty() || confidence < 0.45 {
@@ -1029,12 +1428,88 @@ fn recognize_onnx(rgba: &image::RgbaImage, started: Instant) -> Result<OcrResult
             confidence,
         });
     }
+    Ok(lines)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ocr_lines_score(lines: &[OcrLine]) -> (f32, f32) {
+    let score: f32 = lines.iter().map(|l| l.confidence).sum();
+    let avg = if lines.is_empty() {
+        0.0
+    } else {
+        score / lines.len() as f32
+    };
+    (score, avg)
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+fn recognize_onnx(rgba: &image::RgbaImage, started: Instant) -> Result<OcrResult, String> {
+    recognize_onnx_with_lang(rgba, started, OcrLangChoice::Auto)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn recognize_onnx_with_lang(
+    rgba: &image::RgbaImage,
+    started: Instant,
+    choice: OcrLangChoice,
+) -> Result<OcrResult, String> {
+    if !matches!(capability(), OcrCapability::Ready { .. }) {
+        return Err("Chưa tải mô hình OCR — hãy tải trong Cài đặt > Chụp & OCR".to_string());
+    }
+    // Detector chạy ĐÚNG 1 LẦN cho mọi chế độ ngôn ngữ.
+    let mut boxes = det_run(rgba, 960, 0.50)?;
+    sort_pixel_boxes(&mut boxes);
+    let box_count = boxes.len();
+    let installed = installed_packs();
+
+    let (pack, mut lines) = match choice {
+        OcrLangChoice::Pack(p) => {
+            if !is_pack_installed(p) {
+                return Err(format!(
+                    "Chưa tải gói ngôn ngữ {} — hãy tải trong Cài đặt > Chụp & OCR",
+                    p.full_label(false)
+                ));
+            }
+            (p, recognize_boxes_with_pack(rgba, &boxes, p)?)
+        }
+        OcrLangChoice::Auto => {
+            let Some(first) = installed.first().copied() else {
+                return Err(
+                    "Chưa tải mô hình OCR — hãy tải trong Cài đặt > Chụp & OCR".to_string(),
+                );
+            };
+            let mut best_pack = first;
+            let mut best_lines = recognize_boxes_with_pack(rgba, &boxes, first)?;
+            let (mut best_score, avg_conf) = ocr_lines_score(&best_lines);
+            if installed.len() > 1
+                && (best_lines.len() * 4 < box_count * 3 || avg_conf < 0.78)
+            {
+                for &other in installed.iter().skip(1) {
+                    let other_lines = recognize_boxes_with_pack(rgba, &boxes, other)?;
+                    let (score, _) = ocr_lines_score(&other_lines);
+                    if score > best_score {
+                        best_score = score;
+                        best_pack = other;
+                        best_lines = other_lines;
+                    }
+                }
+            }
+            (best_pack, best_lines)
+        }
+    };
+
+    let (_, avg_conf) = ocr_lines_score(&lines);
+    let low_confidence_hint = !boxes.is_empty()
+        && (lines.is_empty() || avg_conf < 0.72 || lines.len() * 2 < box_count)
+        && installed.len() < OcrLangPack::ALL.len();
     let full_text = sort_and_join_ocr_lines(&mut lines);
     Ok(OcrResult {
         lines,
         full_text,
-        engine_name: "PP-OCRv5 Vi",
+        engine_name: pack.engine_name(),
         elapsed_ms: u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
+        low_confidence_hint,
     })
 }
 
@@ -1048,6 +1523,60 @@ mod tests {
         assert_eq!(chars, vec!["<blank>", "a", "ă", "â", " "]);
         let empty = parse_vi_dict("");
         assert_eq!(empty, vec!["<blank>", " "]);
+    }
+
+    #[test]
+    fn parse_paddle_yml_dict_unquotes_entries_and_stops_at_block_end() {
+        // Header PostProcess:, entry thường, '!' bọc nháy đơn, '''' -> một
+        // nháy đơn, '"' là ký tự nháy kép trong nháy đơn; dừng đúng khi
+        // hết block "  - " (dòng use_space_char không còn tiền tố đó).
+        let yml = "PostProcess:\n  character_dict:\n  - a\n  - '!'\n  - ''''\n  - '\"'\n  - b\n  use_space_char: true\n  - không-đọc\n";
+        let chars = parse_paddle_yml_dict(yml);
+        assert_eq!(chars, vec!["<blank>", "a", "!", "'", "\"", "b", " "]);
+        // Không có character_dict -> chỉ <blank> + " ".
+        assert_eq!(
+            parse_paddle_yml_dict("Global:\n  use_space_char: true\n"),
+            vec!["<blank>", " "]
+        );
+        assert_eq!(parse_paddle_yml_dict(""), vec!["<blank>", " "]);
+    }
+
+    #[test]
+    fn all_lang_packs_manifest_has_https_valid_sha256_and_unique_names() {
+        assert_eq!(OcrLangPack::ALL.len(), 5);
+        let mut names: Vec<&str> = Vec::new();
+        for f in all_model_files() {
+            assert!(f.size_bytes > 0, "dung lượng 0 cho {}", f.name);
+            assert!(is_valid_sha256_hex(f.sha256), "SHA-256 sai cho {}", f.name);
+            assert!(!f.urls.is_empty());
+            for url in f.urls {
+                assert!(url.starts_with("https://"), "URL không https: {url}");
+            }
+            names.push(f.name);
+        }
+        // Detector dùng chung + 5 gói x (rec + dict) = 11 tệp, tên không trùng.
+        assert_eq!(names.len(), 11);
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), names.len(), "tên tệp trùng: {names:?}");
+        // Kích thước exact đã kiểm chứng thực tế theo brief P3.
+        assert_eq!(det_model_file().size_bytes, 4_826_518);
+        assert_eq!(rec_model_file(OcrLangPack::CjkJa).size_bytes, 16_534_782);
+        assert_eq!(dict_model_file(OcrLangPack::CjkJa).size_bytes, 148_345);
+        assert_eq!(rec_model_file(OcrLangPack::Korean).size_bytes, 13_418_787);
+        assert_eq!(dict_model_file(OcrLangPack::Korean).size_bytes, 96_039);
+        assert_eq!(rec_model_file(OcrLangPack::Cyrillic).size_bytes, 8_048_799);
+        assert_eq!(dict_model_file(OcrLangPack::Cyrillic).size_bytes, 6_991);
+        assert_eq!(rec_model_file(OcrLangPack::Thai).size_bytes, 7_891_015);
+        assert_eq!(dict_model_file(OcrLangPack::Thai).size_bytes, 4_667);
+        // Nhãn gói theo đúng brief (vi/en).
+        assert_eq!(OcrLangPack::ViLatin.short_label(false), "Việt·Anh");
+        assert_eq!(OcrLangPack::CjkJa.short_label(true), "CJK·JP");
+        assert_eq!(OcrLangPack::Korean.full_label(false), "Tiếng Hàn · Anh");
+        assert_eq!(OcrLangPack::Thai.engine_name(), "PP-OCRv5 TH");
+        assert_eq!(OcrLangPack::Cyrillic.code(), "cyr");
+        assert_eq!(OcrLangPack::CjkJa.extra_size_mb(), 17);
     }
 
     #[test]

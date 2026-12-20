@@ -20,15 +20,15 @@ use gpui_component::tooltip::Tooltip;
 use crate::app::ocr_actions;
 use crate::app::AppStore;
 use crate::i18n::{Lang, t};
-use crate::system::ocr::{OcrLine, OcrResult};
+use crate::system::ocr::{self, OcrLangChoice, OcrLangPack, OcrLine, OcrResult};
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::theme::{Palette, hexa};
 use crate::ui::zoom::px;
 
 /// Bề ngang chuẩn của popup OCR (tự co gọn trên màn nhỏ qua [`ocr_popup_width`]).
-pub const OCR_POPUP_W: f32 = 360.0;
+pub const OCR_POPUP_W: f32 = 436.0;
 /// Chiều cao tối đa của popup OCR.
-pub const OCR_POPUP_MAX_H: f32 = 340.0;
+pub const OCR_POPUP_MAX_H: f32 = 380.0;
 
 /// Trạng thái hiển thị của popup OCR dùng chung.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +49,10 @@ pub struct OcrPopupController {
     pub show_bboxes: bool,
     pub highlighted_line: Option<usize>,
     pub waiting_model_download: bool,
+    /// Lựa chọn ngôn ngữ hiện tại của thanh pill (mặc định Tự động).
+    pub lang_choice: OcrLangChoice,
+    /// Gói đang chờ tải để tự quét lại đúng gói đó ngay khi tải xong.
+    pub pending_download_pack: Option<OcrLangPack>,
     textarea_dirty: bool,
 }
 
@@ -66,6 +70,8 @@ impl OcrPopupController {
             show_bboxes: true,
             highlighted_line: None,
             waiting_model_download: false,
+            lang_choice: OcrLangChoice::Auto,
+            pending_download_pack: None,
             textarea_dirty: false,
         }
     }
@@ -78,6 +84,7 @@ impl OcrPopupController {
     pub fn close(&mut self) {
         self.phase = OcrPopupPhase::Hidden;
         self.waiting_model_download = false;
+        self.pending_download_pack = None;
         self.highlighted_line = None;
         self.textarea_dirty = false;
     }
@@ -98,6 +105,7 @@ impl OcrPopupController {
     pub fn set_ready(&mut self, result: OcrResult) {
         self.phase = OcrPopupPhase::Ready(result);
         self.waiting_model_download = false;
+        self.pending_download_pack = None;
         self.highlighted_line = None;
         self.textarea_dirty = true;
     }
@@ -105,6 +113,7 @@ impl OcrPopupController {
     pub fn set_error(&mut self, message: String) {
         self.phase = OcrPopupPhase::Error(message);
         self.waiting_model_download = false;
+        self.pending_download_pack = None;
         self.highlighted_line = None;
     }
 
@@ -116,7 +125,7 @@ impl OcrPopupController {
     }
 }
 
-/// Chiều rộng popup theo viewport: tối đa 360px, co gọn trừ lề 2 bên.
+/// Chiều rộng popup theo viewport: tối đa 420px, co gọn trừ lề 2 bên.
 pub fn ocr_popup_width(vp_w: f32) -> f32 {
     (vp_w - 24.0).min(OCR_POPUP_W).clamp(160.0, OCR_POPUP_W)
 }
@@ -228,9 +237,13 @@ fn popup_action_btn(
             cx.stop_propagation();
             on_click(window, cx);
         })
+        .whitespace_nowrap()
+        .flex_shrink_0()
         .child(icon(kind, 14.0, fg))
         .child(
             div()
+                .whitespace_nowrap()
+                .flex_shrink_0()
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg)
@@ -243,7 +256,7 @@ fn popup_action_btn(
 /// callback thao tác trên controller của mình (đóng / thử lại / chèn vào ô
 /// chat / bật tắt khung chữ / bắt đầu tải mô hình).
 #[allow(clippy::too_many_arguments)]
-pub fn render_ocr_popup<V, FClose, FRetry, FInsert, FToggle, FDownload>(
+pub fn render_ocr_popup<V, FClose, FRetry, FInsert, FToggle, FDownload, FSelectLang>(
     view: Entity<V>,
     controller: &mut OcrPopupController,
     store: Entity<AppStore>,
@@ -258,6 +271,7 @@ pub fn render_ocr_popup<V, FClose, FRetry, FInsert, FToggle, FDownload>(
     on_insert: FInsert,
     on_toggle_bboxes: FToggle,
     on_download_start: FDownload,
+    on_select_lang: FSelectLang,
 ) -> AnyElement
 where
     V: 'static,
@@ -266,12 +280,14 @@ where
     FInsert: Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     FToggle: Fn(&mut V, &mut Context<V>) + 'static,
     FDownload: Fn(&mut V, &mut Context<V>) + 'static,
+    FSelectLang: Fn(&mut V, OcrLangChoice, &mut Context<V>) + 'static,
 {
     let on_close: Arc<FClose> = Arc::new(on_close);
     let on_retry: Arc<FRetry> = Arc::new(on_retry);
     let on_insert: Arc<FInsert> = Arc::new(on_insert);
     let on_toggle_bboxes: Arc<FToggle> = Arc::new(on_toggle_bboxes);
     let on_download_start: Arc<FDownload> = Arc::new(on_download_start);
+    let on_select_lang: Arc<FSelectLang> = Arc::new(on_select_lang);
 
     // Tạo/cập nhật TextareaState đúng một lần khi có kết quả mới (render là
     // nơi sẵn Window); các lần render sau giữ nguyên lựa chọn/chỉnh sửa của
@@ -298,6 +314,8 @@ where
     let popup_w = ocr_popup_width(vp_w);
     let phase = controller.phase.clone();
     let show_bboxes_now = controller.show_bboxes;
+    let lang_choice_now = controller.lang_choice;
+    let pending_pack_now = controller.pending_download_pack;
     let textarea_state = controller.textarea.clone();
 
     let view_close = view.clone();
@@ -322,25 +340,33 @@ where
         })
         .child(icon(IconKind::Close, 14.0, pal.text2));
 
+    // Badge 1 dòng gọn: chỉ số dòng + thời gian; tên engine vào tooltip
+    // để header không bao giờ rớt dòng.
     let badge: Option<AnyElement> = match &phase {
-        OcrPopupPhase::Ready(res) => Some(
-            div()
-                .px(px(7.0))
-                .py(px(2.0))
-                .rounded_full()
-                .bg(pal.accent_soft)
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(pal.accent_fg)
-                .child(format!(
-                    "{} · {} {} · {} ms",
-                    res.engine_name,
-                    res.lines.len(),
-                    t(lang, "dòng", "lines"),
-                    res.elapsed_ms
-                ))
-                .into_any_element(),
-        ),
+        OcrPopupPhase::Ready(res) => {
+            let engine_tip = res.engine_name.to_string();
+            Some(
+                div()
+                    .id("ocr-popup-badge")
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(pal.accent_soft)
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.accent_fg)
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .tooltip(move |window, cx| Tooltip::new(engine_tip.clone()).build(window, cx))
+                    .child(format!(
+                        "{} {} · {} ms",
+                        res.lines.len(),
+                        t(lang, "dòng", "lines"),
+                        res.elapsed_ms
+                    ))
+                    .into_any_element(),
+            )
+        }
         _ => None,
     };
 
@@ -356,15 +382,146 @@ where
             div()
                 .flex_1()
                 .min_w_0()
+                .whitespace_nowrap()
+                .truncate()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(pal.text)
-                .child(t(lang, "Văn bản từ ảnh (OCR)", "Text from image (OCR)").to_string()),
+                .child(t(lang, "Văn bản từ ảnh", "Image text").to_string()),
         )
         .when_some(badge, |el, b| el.child(b))
         .child(close_btn);
 
-    // Factory cho nút tải mô hình (dùng chung nút "Tải ngay" và "Thử lại").
+    // Thanh chọn ngôn ngữ 1 hàng ngay dưới header (chỉ khi popup đang mở):
+    // pill mini không rớt dòng; gói chưa tải hiện chấm muted + tooltip dung
+    // lượng, bấm vào sẽ mở trạng thái NeedsDownload đúng gói đó.
+    let lang_bar: Option<AnyElement> = if phase != OcrPopupPhase::Hidden {
+        let mut bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(3.5))
+            .px(px(12.0))
+            .pb(px(6.0));
+        let choices: [(OcrLangChoice, String, Option<OcrLangPack>); 6] = [
+            (
+                OcrLangChoice::Auto,
+                t(lang, "Tự động", "Auto").to_string(),
+                None,
+            ),
+            (
+                OcrLangChoice::Pack(OcrLangPack::ViLatin),
+                OcrLangPack::ViLatin.short_label(lang.is_en()).to_string(),
+                Some(OcrLangPack::ViLatin),
+            ),
+            (
+                OcrLangChoice::Pack(OcrLangPack::CjkJa),
+                OcrLangPack::CjkJa.short_label(lang.is_en()).to_string(),
+                Some(OcrLangPack::CjkJa),
+            ),
+            (
+                OcrLangChoice::Pack(OcrLangPack::Korean),
+                OcrLangPack::Korean.short_label(lang.is_en()).to_string(),
+                Some(OcrLangPack::Korean),
+            ),
+            (
+                OcrLangChoice::Pack(OcrLangPack::Cyrillic),
+                OcrLangPack::Cyrillic.short_label(lang.is_en()).to_string(),
+                Some(OcrLangPack::Cyrillic),
+            ),
+            (
+                OcrLangChoice::Pack(OcrLangPack::Thai),
+                OcrLangPack::Thai.short_label(lang.is_en()).to_string(),
+                Some(OcrLangPack::Thai),
+            ),
+        ];
+        for (choice, label, pack) in choices {
+            let selected = choice == lang_choice_now;
+            let installed = pack.is_none_or(ocr::is_pack_installed);
+            let not_installed = !installed;
+            let tip = match pack {
+                None => t(
+                    lang,
+                    "Tự động chọn gói tốt nhất đã cài",
+                    "Auto-pick the best installed pack",
+                )
+                .to_string(),
+                Some(p) if not_installed => format!(
+                    "{} (~{} MB) — {}",
+                    t(lang, "Chưa tải", "Not downloaded"),
+                    p.download_size_mb(),
+                    t(lang, "Bấm để tải & quét", "Click to download & scan"),
+                ),
+                Some(p) => p.full_label(lang.is_en()).to_string(),
+            };
+            let view_lang = view.clone();
+            let cb_lang = on_select_lang.clone();
+            let fg = if selected {
+                pal.accent_fg
+            } else if not_installed {
+                pal.muted
+            } else {
+                pal.text2
+            };
+            let mut pill = div()
+                .id(match pack {
+                    None => "ocr-popup-lang-auto".to_string(),
+                    Some(p) => format!("ocr-popup-lang-{}", p.code()),
+                })
+                .px(px(6.5))
+                .py(px(3.0))
+                .rounded_full()
+                .bg(if selected { pal.accent_soft } else { pal.surface2 })
+                .border_1()
+                .border_color(if selected {
+                    pal.accent_border
+                } else {
+                    pal.border
+                })
+                .flex()
+                .items_center()
+                .gap(px(3.5))
+                .whitespace_nowrap()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.hover_subtle))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    view_lang.update(cx, |this, cx| cb_lang(this, choice, cx));
+                })
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(fg)
+                        .child(label),
+                );
+            if not_installed {
+                pill = pill.child(
+                    div()
+                        .size(px(5.0))
+                        .rounded_full()
+                        .bg(pal.muted)
+                        .flex_shrink_0(),
+                );
+            }
+            bar = bar.child(pill);
+        }
+        Some(bar.into_any_element())
+    } else {
+        None
+    };
+
+    // Factory cho nút tải mô hình (dùng chung nút "Tải ngay" và "Thử lại"):
+    // tải đúng gói đang chờ nếu có, mặc định gói Tiếng Việt.
     let download_now = {
         let store_dl = store.clone();
         let view_dl = view.clone();
@@ -372,7 +529,11 @@ where
         move |window: &mut Window, cx: &mut App| {
             let _ = window;
             view_dl.update(cx, |this, cx| cb_dl(this, cx));
-            ocr_actions::download_ocr_models_now(store_dl.clone(), cx);
+            ocr_actions::download_ocr_pack_now(
+                store_dl.clone(),
+                pending_pack_now.unwrap_or(OcrLangPack::ViLatin),
+                cx,
+            );
         }
     };
 
@@ -476,6 +637,25 @@ where
                 None => {
                     let view_cancel = view.clone();
                     let cb_cancel = on_close.clone();
+                    let need_msg = match pending_pack_now {
+                        Some(p) => format!(
+                            "{} {} (~{} MB · SHA-256 · {})",
+                            t(lang, "Cần tải gói OCR", "OCR pack required"),
+                            p.full_label(lang.is_en()),
+                            size_mb,
+                            t(lang, "chạy 100% cục bộ", "runs 100% on-device"),
+                        ),
+                        None => format!(
+                            "{} (~{} MB · SHA-256 · {})",
+                            t(
+                                lang,
+                                "Cần tải mô hình OCR tiếng Việt",
+                                "Vietnamese OCR model required"
+                            ),
+                            size_mb,
+                            t(lang, "chạy 100% cục bộ", "runs 100% on-device"),
+                        ),
+                    };
                     div()
                         .flex()
                         .flex_col()
@@ -486,20 +666,7 @@ where
                             div()
                                 .text_size(px(12.5))
                                 .text_color(pal.text2)
-                                .child(format!(
-                                    "{} (~{} MB · SHA-256 · {})",
-                                    t(
-                                        lang,
-                                        "Cần tải mô hình OCR tiếng Việt",
-                                        "Vietnamese OCR model required"
-                                    ),
-                                    size_mb,
-                                    t(
-                                        lang,
-                                        "chạy 100% cục bộ",
-                                        "runs 100% on-device"
-                                    )
-                                )),
+                                .child(need_msg),
                         )
                         .child(
                             div()
@@ -508,8 +675,11 @@ where
                                 .child(popup_action_btn(
                                     "ocr-popup-download",
                                     IconKind::Download,
-                                    t(lang, "Tải ngay", "Download now")
-                                    .to_string(),
+                                    format!(
+                                        "{} (~{} MB)",
+                                        t(lang, "Tải ngay", "Download now"),
+                                        size_mb,
+                                    ),
                                     pal,
                                     true,
                                     download_now,
@@ -530,16 +700,52 @@ where
             }
         }
         OcrPopupPhase::Ready(res) => {
+            // Banner amber nhẹ gợi ý tải thêm gói khi độ tin cậy thấp.
+            let hint_banner: Option<AnyElement> = if res.low_confidence_hint {
+                Some(
+                    div()
+                        .mx(px(12.0))
+                        .mb(px(8.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(hexa(0xf59e0b, 0.14))
+                        .text_size(px(11.0))
+                        .text_color(pal.amber)
+                        .child(
+                            t(
+                                lang,
+                                "Độ tin cậy thấp — ảnh có thể chứa ngôn ngữ khác, chọn gói phía trên để tải & quét lại.",
+                                "Low confidence — this image may use another language; pick a pack above to download & rescan.",
+                            )
+                            .to_string(),
+                        )
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
             if res.full_text.trim().is_empty() {
                 div()
-                    .px(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
                     .pb(px(12.0))
-                    .text_size(px(12.5))
-                    .text_color(pal.muted)
                     .child(
-                        t(lang, "Không phát hiện chữ trong ảnh", "No text detected in image")
-                            .to_string(),
+                        div()
+                            .px(px(14.0))
+                            .text_size(px(12.5))
+                            .text_color(pal.muted)
+                            .child(
+                                t(
+                                    lang,
+                                    "Không phát hiện chữ trong ảnh",
+                                    "No text detected in image",
+                                )
+                                .to_string(),
+                            ),
                     )
+                    .when_some(hint_banner, |el, b| el.child(b))
                     .into_any_element()
             } else {
                 let full_text = res.full_text.clone();
@@ -548,7 +754,7 @@ where
                 let copy_btn = popup_action_btn(
                     "ocr-popup-copy-all",
                     IconKind::Copy,
-                    t(lang, "Sao chép tất cả", "Copy all").to_string(),
+                    t(lang, "Chép hết", "Copy all").to_string(),
                     pal,
                     false,
                     move |_, cx| {
@@ -593,7 +799,7 @@ where
                 let insert_btn = popup_action_btn(
                     "ocr-popup-insert",
                     IconKind::Send,
-                    t(lang, "Chèn vào ô chat", "Insert into chat").to_string(),
+                    t(lang, "Chèn vào chat", "Insert into chat").to_string(),
                     pal,
                     true,
                     move |window, cx| {
@@ -623,14 +829,14 @@ where
                     None => div().into_any_element(),
                 };
 
-                let mut actions = div()
+                // Footer ĐÚNG 1 hàng ngang (không wrap): trái = Chép hết +
+                // Khung chữ, phải = Chèn vào chat (primary).
+                let mut left_group = div()
                     .flex()
-                    .flex_wrap()
+                    .flex_row()
+                    .items_center()
                     .gap(px(8.0))
-                    .px(px(12.0))
-                    .pb(px(12.0))
-                    .child(copy_btn)
-                    .child(insert_btn);
+                    .child(copy_btn);
                 if has_bboxes {
                     let view_tgl = view.clone();
                     let cb_tgl = on_toggle_bboxes.clone();
@@ -645,7 +851,7 @@ where
                             t(lang, "Khung chữ", "Text boxes").to_string(),
                         )
                     };
-                    actions = actions.child(popup_action_btn(
+                    left_group = left_group.child(popup_action_btn(
                         "ocr-popup-toggle-bboxes",
                         eye_kind,
                         eye_label,
@@ -656,11 +862,22 @@ where
                         },
                     ));
                 }
+                let actions = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .pb(px(12.0))
+                    .child(left_group)
+                    .child(insert_btn);
 
                 div()
                     .flex()
                     .flex_col()
                     .child(ta_el)
+                    .when_some(hint_banner, |el, b| el.child(b))
                     .child(actions)
                     .into_any_element()
             }
@@ -728,6 +945,7 @@ where
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(header)
+        .when_some(lang_bar, |el, b| el.child(b))
         .child(body)
         .into_any_element()
 }
@@ -753,6 +971,7 @@ mod tests {
             full_text: "Xin chào\n0901234567".to_string(),
             engine_name: "PP-OCRv5 Vi",
             elapsed_ms: 42,
+            low_confidence_hint: false,
         }
     }
 
@@ -786,6 +1005,8 @@ mod tests {
         assert!(!ctl.is_open());
         assert_eq!(ctl.phase, OcrPopupPhase::Hidden);
         assert!(ctl.show_bboxes);
+        assert_eq!(ctl.lang_choice, OcrLangChoice::Auto);
+        assert_eq!(ctl.pending_download_pack, None);
 
         ctl.set_loading();
         assert!(ctl.is_open());
