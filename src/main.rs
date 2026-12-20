@@ -1176,6 +1176,7 @@ fn main() {
                             let _ = h.update(cx, |_, window, _| window.minimize_window());
                         }
                     }
+                    let sess_gen = store.read(cx).session_gen;
                     let store_spawn = store.clone();
                     cx.spawn(async move |cx: &mut AsyncApp| {
                         if exclude_zalux {
@@ -1187,18 +1188,73 @@ fn main() {
                             app::spawn_bg(system::screenshot::capture_screen(scale_hint)).await;
                         match result {
                             Ok(Ok(captured)) => {
-                                store_spawn.update(cx, |s, cx| {
+                                // Dựng preview GPU ở nền (spawn_blocking): ảnh
+                                // lớn phải resize + chuyển BGRA ngoài luồng UI.
+                                let (cap_w, cap_h) = (captured.width, captured.height);
+                                let rgba_for_preview = captured.rgba.clone();
+                                let bg_preview = app::spawn_bg(async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        if cap_w.max(cap_h) > 4096 {
+                                            let scale =
+                                                4096.0 / cap_w.max(cap_h) as f32;
+                                            let nw = ((cap_w as f32 * scale).round()
+                                                as u32)
+                                                .max(1);
+                                            let nh = ((cap_h as f32 * scale).round()
+                                                as u32)
+                                                .max(1);
+                                            let raw = image::imageops::resize(
+                                                &rgba_for_preview,
+                                                nw,
+                                                nh,
+                                                image::imageops::FilterType::Triangle,
+                                            )
+                                            .into_raw();
+                                            app::media_cache::render_image_from_rgba(
+                                                nw, nh, raw,
+                                            )
+                                        } else {
+                                            app::media_cache::render_image_from_rgba(
+                                                cap_w,
+                                                cap_h,
+                                                rgba_for_preview.into_raw(),
+                                            )
+                                        }
+                                    })
+                                    .await
+                                })
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .flatten();
+                                let discarded = store_spawn.update(cx, |s, cx| {
+                                    if !s.logged_in
+                                        || s.app_lock.locked()
+                                        || s.session_gen != sess_gen
+                                    {
+                                        s.screenshot_capturing = false;
+                                        cx.notify();
+                                        return true;
+                                    }
                                     s.screenshot_seq = s.screenshot_seq.wrapping_add(1);
                                     let session_id = s.screenshot_seq;
                                     s.screenshot_session = Some(app::ScreenshotSession {
                                         session_id,
+                                        session_gen: sess_gen,
                                         screen: std::sync::Arc::new(captured),
+                                        bg_preview,
                                         exclude_zalux,
                                         target_thread_id,
                                     });
                                     s.screenshot_capturing = false;
                                     cx.notify();
+                                    false
                                 });
+                                if discarded && exclude_zalux {
+                                    store_spawn.update(cx, |_, cx| {
+                                        cx.emit(app::AppEvent::FocusMainWindow);
+                                    });
+                                }
                             }
                             Ok(Err(system::screenshot::CaptureError::Cancelled)) => {
                                 store_spawn.update(cx, |s, cx| {

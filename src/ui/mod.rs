@@ -68,10 +68,34 @@ pub(crate) enum FindShortcutAction {
     GlobalSearch,
 }
 
+/// Quyết định hành động tìm kiếm thuần từ phím tắt ĐÃ cấu hình (Hotkey Studio):
+/// chỉ trả hành động khi phím bấm khớp `find_global` hoặc `find_in_chat` đã cấu
+/// hình — không còn nhánh `Ctrl/Cmd+F` cứng đè phím tắt tuỳ biến khác.
+pub(crate) fn resolve_configured_find_shortcut(
+    find_in_chat_match: bool,
+    find_global_match: bool,
+    has_active: bool,
+    rail_tab: usize,
+) -> Option<FindShortcutAction> {
+    if find_global_match {
+        Some(FindShortcutAction::GlobalSearch)
+    } else if find_in_chat_match {
+        Some(if has_active && rail_tab == 0 {
+            FindShortcutAction::ChatSearch
+        } else {
+            FindShortcutAction::GlobalSearch
+        })
+    } else {
+        None
+    }
+}
+
 /// Phân loại phím tắt tìm kiếm chuẩn 3 OS (#192): `ctrl_or_cmd` do caller tính theo OS
 /// (`Cmd`/`platform` trên macOS, `Ctrl` trên Windows/Linux).
 /// `Shift` luôn ưu tiên tìm toàn cục; không `Shift` thì tìm trong hội thoại khi đang ở
 /// tab Tin nhắn (`rail_tab == 0`) với một hội thoại đang mở, ngược lại tìm toàn cục.
+/// Chỉ giữ cho unit test (đường nóng dùng [`resolve_configured_find_shortcut`]).
+#[cfg(test)]
 pub(crate) fn resolve_find_shortcut(
     ctrl_or_cmd: bool,
     shift: bool,
@@ -1040,15 +1064,11 @@ impl RootShell {
             return;
         }
 
-        // Chuẩn 3 OS (#192): macOS dùng `Cmd` (`platform`), Windows/Linux dùng `Ctrl`.
-        let find_modifier = if cfg!(target_os = "macos") {
-            event.keystroke.modifiers.platform
-        } else {
-            event.keystroke.modifiers.control
-        };
+        // Chỉ tôn trọng phím tắt tìm kiếm ĐÃ cấu hình (Hotkey Studio) — không
+        // còn nhánh `Ctrl/Cmd+F` cứng để phím khác gán `Ctrl/Cmd+F` vẫn chạy.
         let find_in_chat_match = matches_hotkey(&hotkeys.find_in_chat);
         let find_global_match = matches_hotkey(&hotkeys.find_global);
-        if find_in_chat_match || find_global_match || (find_modifier && key.eq_ignore_ascii_case("f")) {
+        if find_in_chat_match || find_global_match {
             let (logged_in, has_active, rail_tab, need_drawer) = {
                 let s = self.store.read(cx);
                 (
@@ -1059,20 +1079,12 @@ impl RootShell {
                 )
             };
             if logged_in {
-                let custom_action = if find_global_match {
-                    Some(FindShortcutAction::GlobalSearch)
-                } else if find_in_chat_match {
-                    Some(if has_active && rail_tab == 0 {
-                        FindShortcutAction::ChatSearch
-                    } else {
-                        FindShortcutAction::GlobalSearch
-                    })
-                } else {
-                    None
-                };
-                match custom_action
-                    .or_else(|| resolve_find_shortcut(find_modifier, shift, key, has_active, rail_tab))
-                {
+                match resolve_configured_find_shortcut(
+                    find_in_chat_match,
+                    find_global_match,
+                    has_active,
+                    rail_tab,
+                ) {
                     Some(FindShortcutAction::ChatSearch) => {
                         // Bấm `Ctrl/Cmd+F` lần nữa chỉ focus lại ô tìm kiếm, KHÔNG đóng hộp;
                         // đóng bằng `Esc` hoặc nút `×` (#192).
@@ -1136,10 +1148,12 @@ impl RootShell {
         // (shortcut() tự chuyển Unlock khi đã có PIN, Create khi chưa có).
         if matches_hotkey(&hotkeys.screenshot_with_zalux) {
             crate::app::screenshot_actions::request_screenshot(self.store.clone(), false, cx);
+            cx.stop_propagation();
             return;
         }
         if matches_hotkey(&hotkeys.screenshot_hide_zalux) {
             crate::app::screenshot_actions::request_screenshot(self.store.clone(), true, cx);
+            cx.stop_propagation();
             return;
         }
         if matches_hotkey(&hotkeys.lock_app) {
@@ -2702,7 +2716,7 @@ impl Render for RootShell {
 
 #[cfg(test)]
 mod find_shortcut_tests {
-    use super::{resolve_find_shortcut, FindShortcutAction};
+    use super::{resolve_configured_find_shortcut, resolve_find_shortcut, FindShortcutAction};
 
     #[test]
     fn ctrl_or_cmd_f_without_active_thread_opens_global_search() {
@@ -2745,5 +2759,35 @@ mod find_shortcut_tests {
         assert_eq!(resolve_find_shortcut(true, false, "g", true, 0), None);
         assert_eq!(resolve_find_shortcut(true, true, "k", true, 0), None);
         assert_eq!(resolve_find_shortcut(true, false, "", true, 0), None);
+    }
+
+    #[test]
+    fn configured_find_shortcuts_respect_hotkey_studio_choices() {
+        use super::FindShortcutAction::{ChatSearch, GlobalSearch};
+        // Đã đổi cả hai phím trong Hotkey Studio: không chặn `Ctrl/Cmd+F` nữa.
+        assert_eq!(resolve_configured_find_shortcut(false, false, true, 0), None);
+        assert_eq!(resolve_configured_find_shortcut(false, false, false, 2), None);
+        // Global luôn thắng khi khớp.
+        assert_eq!(
+            resolve_configured_find_shortcut(true, true, true, 0),
+            Some(GlobalSearch)
+        );
+        assert_eq!(
+            resolve_configured_find_shortcut(false, true, true, 0),
+            Some(GlobalSearch)
+        );
+        // In-chat: có hội thoại ở tab Tin nhắn → chat, ngược lại → global.
+        assert_eq!(
+            resolve_configured_find_shortcut(true, false, true, 0),
+            Some(ChatSearch)
+        );
+        assert_eq!(
+            resolve_configured_find_shortcut(true, false, false, 0),
+            Some(GlobalSearch)
+        );
+        assert_eq!(
+            resolve_configured_find_shortcut(true, false, true, 1),
+            Some(GlobalSearch)
+        );
     }
 }

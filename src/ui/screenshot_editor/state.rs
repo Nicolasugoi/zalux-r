@@ -38,18 +38,44 @@ pub enum Corner {
     BottomRight,
 }
 
+/// Khung hiển thị ảnh trong viewport logical `(ox, oy, rw, rh)`.
+/// Nếu tỷ lệ ảnh khớp viewport trong sai số 2%, lấp đầy `(0, 0, vp_w, vp_h)`.
+/// Ngược lại (ảnh đa màn hình khác tỷ lệ cửa sổ), căn giữa kiểu Contain
+/// để giữ nguyên tỷ lệ 1:1, tránh méo hình.
+pub fn image_viewport_rect(vp_w: f32, vp_h: f32, img_w: f32, img_h: f32) -> (f32, f32, f32, f32) {
+    let vw = vp_w.max(1.0);
+    let vh = vp_h.max(1.0);
+    if img_w <= 0.0 || img_h <= 0.0 {
+        return (0.0, 0.0, vw, vh);
+    }
+    let img_aspect = img_w / img_h;
+    let vp_aspect = vw / vh;
+    if ((img_aspect - vp_aspect) / vp_aspect).abs() <= 0.02 {
+        return (0.0, 0.0, vw, vh);
+    }
+    let scale = (vw / img_w).min(vh / img_h);
+    let rw = (img_w * scale).max(1.0);
+    let rh = (img_h * scale).max(1.0);
+    let ox = (vw - rw) * 0.5;
+    let oy = (vh - rh) * 0.5;
+    (ox, oy, rw, rh)
+}
+
 /// Logical viewport -> pixel ảnh gốc.
 pub fn log_to_img(lx: f32, ly: f32, vp_w: f32, vp_h: f32, img_w: f32, img_h: f32) -> (f32, f32) {
-    let sx = if vp_w > 0.0 { img_w / vp_w } else { 1.0 };
-    let sy = if vp_h > 0.0 { img_h / vp_h } else { 1.0 };
-    (lx * sx, ly * sy)
+    let (ox, oy, rw, rh) = image_viewport_rect(vp_w, vp_h, img_w, img_h);
+    let rw = rw.max(1.0);
+    let rh = rh.max(1.0);
+    ((lx - ox) * img_w / rw, (ly - oy) * img_h / rh)
 }
 
 /// Pixel ảnh gốc -> logical viewport.
 pub fn img_to_log(ix: f32, iy: f32, vp_w: f32, vp_h: f32, img_w: f32, img_h: f32) -> (f32, f32) {
-    let sx = if vp_w > 0.0 { img_w / vp_w } else { 1.0 };
-    let sy = if vp_h > 0.0 { img_h / vp_h } else { 1.0 };
-    (ix / sx, iy / sy)
+    let (ox, oy, rw, rh) = image_viewport_rect(vp_w, vp_h, img_w, img_h);
+    if img_w <= 0.0 || img_h <= 0.0 {
+        return (ix, iy);
+    }
+    (ox + ix * rw / img_w, oy + iy * rh / img_h)
 }
 
 /// Neo cụm công cụ ở góc phải vùng chọn (toạ độ logical của góc trái-trên cụm).
@@ -320,6 +346,10 @@ impl EditorState {
             cursor_img: (0.0, 0.0),
             ocr_busy: false,
         }
+    }
+
+    pub fn image_rect(&self, vp_w: f32, vp_h: f32) -> (f32, f32, f32, f32) {
+        image_viewport_rect(vp_w, vp_h, self.img_w, self.img_h)
     }
 
     pub fn log_to_img(&self, lx: f32, ly: f32, vp_w: f32, vp_h: f32) -> (f32, f32) {
@@ -1116,5 +1146,35 @@ mod tests {
                 "dock không tràn mép dưới: y={y}"
             );
         }
+    }
+
+    #[test]
+    fn image_viewport_rect_contain_and_roundtrip() {
+        // Single screen same aspect.
+        assert_eq!(image_viewport_rect(1920.0, 1080.0, 1920.0, 1080.0), (0.0, 0.0, 1920.0, 1080.0));
+        // HiDPI same aspect.
+        assert_eq!(image_viewport_rect(1920.0, 1080.0, 3840.0, 2160.0), (0.0, 0.0, 1920.0, 1080.0));
+        // Multi-monitor wide image into single-screen viewport: letterbox.
+        let (ox, oy, rw, rh) = image_viewport_rect(1920.0, 1080.0, 3840.0, 1080.0);
+        assert_eq!(rw, 1920.0);
+        assert_eq!(rh, 540.0);
+        assert_eq!(ox, 0.0);
+        assert_eq!(oy, 270.0);
+        // Roundtrip log<->img within 1e-3.
+        let st = EditorState::new(3840.0, 1080.0);
+        for (x, y) in [(0.0f32, 0.0f32), (123.4, 567.8), (3840.0, 1080.0), (1920.0, 540.0)] {
+            let (lx, ly) = st.img_to_log(x, y, 1920.0, 1080.0);
+            let (bx, by) = st.log_to_img(lx, ly, 1920.0, 1080.0);
+            assert!((bx - x).abs() < 1e-3, "roundtrip x {x} -> {bx}");
+            assert!((by - y).abs() < 1e-3, "roundtrip y {y} -> {by}");
+        }
+        // Free functions agree with method.
+        assert_eq!(st.image_rect(1920.0, 1080.0), (0.0, 270.0, 1920.0, 540.0));
+        let (lx, ly) = img_to_log(3840.0, 1080.0, 1920.0, 1080.0, 3840.0, 1080.0);
+        let (ix, iy) = log_to_img(lx, ly, 1920.0, 1080.0, 3840.0, 1080.0);
+        assert!((ix - 3840.0).abs() < 1e-3);
+        assert!((iy - 1080.0).abs() < 1e-3);
+        // Degenerate image size fills viewport.
+        assert_eq!(image_viewport_rect(800.0, 600.0, 0.0, 0.0), (0.0, 0.0, 800.0, 600.0));
     }
 }

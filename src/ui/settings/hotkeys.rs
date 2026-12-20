@@ -165,7 +165,9 @@ pub(super) fn format_combo_display(combo: &str, is_macos: bool) -> String {
     if tokens.is_empty() {
         return String::new();
     }
-    let (key, mods) = tokens.split_last().unwrap();
+    let Some((key, mods)) = tokens.split_last() else {
+        return String::new();
+    };
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     for m in mods.iter().copied() {
         out.push(

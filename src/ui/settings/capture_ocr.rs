@@ -318,8 +318,8 @@ impl SettingsModalView {
             .is_some_and(|p| p.failed.is_none());
         let failed_msg = ocr_download.as_ref().and_then(|p| p.failed.clone());
 
-        let (dot_color, engine_title, engine_desc): (gpui::Hsla, String, String) = if downloading {
-            let p = ocr_download.as_ref().expect("đang tải");
+        let (dot_color, engine_title, engine_desc): (gpui::Hsla, String, String) =
+            if let Some(p) = ocr_download.as_ref().filter(|p| p.failed.is_none()) {
             let total = p.total_bytes.max(1) as f64;
             let pct = (p.downloaded_bytes as f64 / total * 100.0).clamp(0.0, 100.0);
             (
@@ -497,10 +497,6 @@ impl SettingsModalView {
             let mut list = div().w_full().flex().flex_col();
             for pack in crate::system::ocr::OcrLangPack::ALL {
                 let installed = installed_packs_list.contains(&pack);
-                let this_downloading = downloading
-                    && ocr_download
-                        .as_ref()
-                        .is_some_and(|p| p.pack == Some(pack));
                 let mut main_row = div()
                     .w_full()
                     .flex()
@@ -534,8 +530,9 @@ impl SettingsModalView {
                             .child(format!("~{} MB", pack.download_size_mb())),
                     );
                 let mut download_bar: Option<AnyElement> = None;
-                if this_downloading {
-                    let p = ocr_download.as_ref().expect("đang tải gói này");
+                if let Some(p) =
+                    ocr_download.as_ref().filter(|p| p.failed.is_none() && p.pack == Some(pack))
+                {
                     let pct = (p.downloaded_bytes as f64 / p.total_bytes.max(1) as f64)
                         .clamp(0.0, 1.0);
                     let pct_i = (pct * 100.0).round() as u32;

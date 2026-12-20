@@ -26,12 +26,47 @@ pub fn request_screenshot(store: Entity<AppStore>, exclude_zalux: bool, cx: &mut
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScreenshotDelivery {
+    Discard,
+    SendNow,
+    AttachDraft,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_screenshot_delivery(
+    logged_in: bool,
+    locked: bool,
+    current_session_gen: u64,
+    expected_session_gen: u64,
+    send_immediately: bool,
+    active_thread_id: Option<&str>,
+    target_thread_id: Option<&str>,
+    active_group_send_locked: bool,
+) -> ScreenshotDelivery {
+    if !logged_in || locked || current_session_gen != expected_session_gen {
+        return ScreenshotDelivery::Discard;
+    }
+    let active_nonempty = active_thread_id.is_some_and(|t| !t.trim().is_empty());
+    if send_immediately
+        && active_nonempty
+        && !active_group_send_locked
+        && target_thread_id.is_none_or(|t| active_thread_id == Some(t))
+    {
+        ScreenshotDelivery::SendNow
+    } else {
+        ScreenshotDelivery::AttachDraft
+    }
+}
+
 /// Ghi PNG ảnh chụp ra đĩa rồi gửi ngay (`send_immediately` + có hội thoại mở,
 /// không bị khoá gửi nhóm) hoặc đính kèm vào khung soạn tin hiện tại.
 pub fn complete_screenshot_send_or_attach(
     store: Entity<AppStore>,
     rgba: image::RgbaImage,
     send_immediately: bool,
+    expected_session_gen: u64,
+    target_thread_id: Option<String>,
     cx: &mut App,
 ) {
     let store_bg = store.clone();
@@ -89,23 +124,46 @@ pub fn complete_screenshot_send_or_attach(
             }
         };
         let path_str = path.to_string_lossy().into_owned();
-        cx.update(|cx| {
-            let should_send_now = send_immediately
-                && store_bg
-                    .read(cx)
-                    .active
-                    .as_deref()
-                    .is_some_and(|tid| !tid.trim().is_empty())
-                && !store_bg.read(cx).is_active_group_send_locked();
-            if should_send_now {
-                chat_actions::send_files_now(store_bg.clone(), vec![path_str], cx);
-            } else {
-                chat_actions::queue_pending_files(store_bg.clone(), vec![path_str], cx);
-                store_bg.update(cx, |_, cx| {
-                    cx.emit(AppEvent::FocusComposer);
-                });
+        let target_for_decision = target_thread_id.clone();
+        let discarded = cx.update(|cx| {
+            let delivery = {
+                let s = store_bg.read(cx);
+                resolve_screenshot_delivery(
+                    s.logged_in,
+                    s.app_lock.locked(),
+                    s.session_gen,
+                    expected_session_gen,
+                    send_immediately,
+                    s.active.as_deref(),
+                    target_for_decision.as_deref(),
+                    s.is_active_group_send_locked(),
+                )
+            };
+            match delivery {
+                ScreenshotDelivery::Discard => true,
+                ScreenshotDelivery::SendNow => {
+                    chat_actions::send_files_now(store_bg.clone(), vec![path_str], cx);
+                    false
+                }
+                ScreenshotDelivery::AttachDraft => {
+                    chat_actions::queue_pending_files(store_bg.clone(), vec![path_str], cx);
+                    store_bg.update(cx, |_, cx| {
+                        cx.emit(AppEvent::FocusComposer);
+                    });
+                    false
+                }
             }
         });
+        if discarded {
+            let discard_path = path.clone();
+            let _ = spawn_bg(async move {
+                tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_file(&discard_path);
+                })
+                .await
+            })
+            .await;
+        }
     })
     .detach();
 }
@@ -270,5 +328,91 @@ pub fn close_screenshot_session(store: Entity<AppStore>, cx: &mut App) {
         store.update(cx, |_, cx| {
             cx.emit(AppEvent::FocusMainWindow);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_screenshot_delivery, ScreenshotDelivery};
+
+    fn resolve(
+        logged_in: bool,
+        locked: bool,
+        current: u64,
+        expected: u64,
+        send_now: bool,
+        active: Option<&str>,
+        target: Option<&str>,
+        group_locked: bool,
+    ) -> ScreenshotDelivery {
+        resolve_screenshot_delivery(
+            logged_in, locked, current, expected, send_now, active, target, group_locked,
+        )
+    }
+
+    #[test]
+    fn delivery_discards_when_logged_out_locked_or_stale_session() {
+        assert_eq!(
+            resolve(false, false, 7, 7, true, Some("t1"), Some("t1"), false),
+            ScreenshotDelivery::Discard
+        );
+        assert_eq!(
+            resolve(true, true, 7, 7, true, Some("t1"), Some("t1"), false),
+            ScreenshotDelivery::Discard
+        );
+        assert_eq!(
+            resolve(true, false, 8, 7, true, Some("t1"), Some("t1"), false),
+            ScreenshotDelivery::Discard
+        );
+        assert_eq!(
+            resolve(true, false, 6, 7, false, None, None, false),
+            ScreenshotDelivery::Discard
+        );
+    }
+
+    #[test]
+    fn delivery_sends_now_only_on_exact_target_match() {
+        // Target khớp hội thoại đang mở.
+        assert_eq!(
+            resolve(true, false, 7, 7, true, Some("t1"), Some("t1"), false),
+            ScreenshotDelivery::SendNow
+        );
+        // Không có target chốt từ đầu phiên: gửi vào hội thoại đang mở.
+        assert_eq!(
+            resolve(true, false, 7, 7, true, Some("t1"), None, false),
+            ScreenshotDelivery::SendNow
+        );
+        // Người dùng đã chuyển hội thoại: KHÔNG gửi nhầm, chỉ gắn nháp.
+        assert_eq!(
+            resolve(true, false, 7, 7, true, Some("t2"), Some("t1"), false),
+            ScreenshotDelivery::AttachDraft
+        );
+    }
+
+    #[test]
+    fn delivery_attach_draft_for_all_other_cases() {
+        // Không yêu cầu gửi ngay.
+        assert_eq!(
+            resolve(true, false, 7, 7, false, Some("t1"), Some("t1"), false),
+            ScreenshotDelivery::AttachDraft
+        );
+        // Không có hội thoại đang mở / id rỗng / toàn khoảng trắng.
+        assert_eq!(
+            resolve(true, false, 7, 7, true, None, None, false),
+            ScreenshotDelivery::AttachDraft
+        );
+        assert_eq!(
+            resolve(true, false, 7, 7, true, Some(""), Some(""), false),
+            ScreenshotDelivery::AttachDraft
+        );
+        assert_eq!(
+            resolve(true, false, 7, 7, true, Some("  "), None, false),
+            ScreenshotDelivery::AttachDraft
+        );
+        // Nhóm đang khoá gửi.
+        assert_eq!(
+            resolve(true, false, 7, 7, true, Some("t1"), Some("t1"), true),
+            ScreenshotDelivery::AttachDraft
+        );
     }
 }

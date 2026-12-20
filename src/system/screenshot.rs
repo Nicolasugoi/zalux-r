@@ -695,15 +695,15 @@ fn capture_windows_blocking(scale_hint: f32) -> Result<CapturedScreen, CaptureEr
     }
 
     unsafe {
-        let mut x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let mut y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let mut w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let mut h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        let mut x = 0;
+        let mut y = 0;
+        let mut w = GetSystemMetrics(SM_CXSCREEN);
+        let mut h = GetSystemMetrics(SM_CYSCREEN);
         if w <= 0 || h <= 0 {
-            x = 0;
-            y = 0;
-            w = GetSystemMetrics(SM_CXSCREEN);
-            h = GetSystemMetrics(SM_CYSCREEN);
+            x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
         }
         if w <= 0 || h <= 0 {
             return Err(CaptureError::BackendUnavailable(
@@ -749,6 +749,7 @@ fn capture_windows_blocking(scale_hint: f32) -> Result<CapturedScreen, CaptureEr
         if BitBlt(mem_dc.0, 0, 0, w, h, screen_dc.0, x, y, SRCCOPY | CAPTUREBLT) == 0 {
             return Err(CaptureError::Failed("BitBlt chụp màn hình thất bại".to_string()));
         }
+        drop(_selected);
 
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {

@@ -10,6 +10,7 @@
 //! Mọi hàm nặng (Vision/ONNX) đều chạy trên `tokio::task::spawn_blocking`
 //! để không bao giờ chặn luồng UI GPUI.
 
+#[cfg(not(target_os = "macos"))]
 use std::io::Write as _;
 use std::time::Instant;
 
@@ -118,11 +119,10 @@ impl OcrLangPack {
 
     /// Dung lượng cần tải thêm để cài gói: cộng ~5 MB detector nếu chưa có.
     pub fn download_size_mb(self) -> u16 {
-        let det = det_model_file();
-        let det_present = model_dir()
-            .join(det.name)
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() == det.size_bytes);
+        #[cfg(target_os = "macos")]
+        let det_present = false;
+        #[cfg(not(target_os = "macos"))]
+        let det_present = cached_install_mask() & (1 << 5) != 0;
         self.extra_size_mb() + if det_present { 0 } else { 5 }
     }
 
@@ -181,16 +181,10 @@ struct ModelFile {
     urls: &'static [&'static str],
 }
 
-const DET_GITHUB: &str =
-    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/ppocrv5_det.onnx";
 const DET_HF_OFFICIAL: &str =
     "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/main/inference.onnx";
 const DET_HF_MIRROR: &str = "https://huggingface.co/dekthedev/PP-OCRv5-mobile-rec-vi-synth-RK3588/resolve/main/ppocrv5_det.onnx";
-const REC_GITHUB: &str =
-    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/ppocrv5_vi_rec.onnx";
 const REC_HF_MIRROR: &str = "https://huggingface.co/dekthedev/PP-OCRv5-mobile-rec-vi-synth-RK3588/resolve/main/ppocrv5_vi_rec.onnx";
-const DICT_GITHUB: &str =
-    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/vi_dict.txt";
 const DICT_HF_MIRROR: &str = "https://huggingface.co/dekthedev/PP-OCRv5-mobile-rec-vi-synth-RK3588/resolve/main/vi_dict.txt";
 
 #[allow(dead_code)]
@@ -199,19 +193,19 @@ const MODEL_FILES: [ModelFile; 3] = [
         name: DET_FILE,
         size_bytes: 4_826_518,
         sha256: "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d",
-        urls: &[DET_GITHUB, DET_HF_OFFICIAL, DET_HF_MIRROR],
+        urls: &[DET_HF_OFFICIAL, DET_HF_MIRROR],
     },
     ModelFile {
         name: REC_FILE,
         size_bytes: 8_068_048,
         sha256: "7b024adc9b764447ed81704bf845c84ceb493bdf69b2f0053af2d29c184b84a3",
-        urls: &[REC_GITHUB, REC_HF_MIRROR],
+        urls: &[REC_HF_MIRROR],
     },
     ModelFile {
         name: DICT_FILE,
         size_bytes: 2_976,
         sha256: "0081e7f08724242c40ca7be750260c158c2431a120db5f7e1bdff8a5afaba76d",
-        urls: &[DICT_GITHUB, DICT_HF_MIRROR],
+        urls: &[DICT_HF_MIRROR],
     },
 ];
 
@@ -225,48 +219,24 @@ pub const TH_REC_FILE: &str = "ppocrv5_th_rec.onnx";
 pub const TH_DICT_FILE: &str = "th_inference.yml";
 
 #[allow(dead_code)]
-const CJK_REC_GITHUB: &str =
-    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/ppocrv5_cjk_rec.onnx";
-#[allow(dead_code)]
 const CJK_REC_HF: &str =
     "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx";
-#[allow(dead_code)]
-const CJK_DICT_GITHUB: &str =
-    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/cjk_inference.yml";
 #[allow(dead_code)]
 const CJK_DICT_HF: &str =
     "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/main/inference.yml";
 #[allow(dead_code)]
-const KO_REC_GITHUB: &str =
-    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/ppocrv5_ko_rec.onnx";
-#[allow(dead_code)]
 const KO_REC_HF: &str = "https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx";
-#[allow(dead_code)]
-const KO_DICT_GITHUB: &str =
-    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/ko_inference.yml";
 #[allow(dead_code)]
 const KO_DICT_HF: &str =
     "https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.yml";
 #[allow(dead_code)]
-const CYR_REC_GITHUB: &str =
-    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/ppocrv5_cyr_rec.onnx";
-#[allow(dead_code)]
 const CYR_REC_HF: &str = "https://huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx";
-#[allow(dead_code)]
-const CYR_DICT_GITHUB: &str =
-    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/cyr_inference.yml";
 #[allow(dead_code)]
 const CYR_DICT_HF: &str =
     "https://huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.yml";
 #[allow(dead_code)]
-const TH_REC_GITHUB: &str =
-    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/ppocrv5_th_rec.onnx";
-#[allow(dead_code)]
 const TH_REC_HF: &str =
     "https://huggingface.co/PaddlePaddle/th_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx";
-#[allow(dead_code)]
-const TH_DICT_GITHUB: &str =
-    "https://github.com/todo-laterx/zalux-r/releases/download/ocr-models-v1/th_inference.yml";
 #[allow(dead_code)]
 const TH_DICT_HF: &str =
     "https://huggingface.co/PaddlePaddle/th_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.yml";
@@ -276,56 +246,56 @@ const CJK_REC: ModelFile = ModelFile {
     name: CJK_REC_FILE,
     size_bytes: 16_534_782,
     sha256: "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092",
-    urls: &[CJK_REC_GITHUB, CJK_REC_HF],
+    urls: &[CJK_REC_HF],
 };
 #[allow(dead_code)]
 const CJK_DICT: ModelFile = ModelFile {
     name: CJK_DICT_FILE,
     size_bytes: 148_345,
     sha256: "5dfeb2777f6d0db8177d8128a8acfcf6e6276dc4ac73ea3bf0dc06d6a5e85d8e",
-    urls: &[CJK_DICT_GITHUB, CJK_DICT_HF],
+    urls: &[CJK_DICT_HF],
 };
 #[allow(dead_code)]
 const KO_REC: ModelFile = ModelFile {
     name: KO_REC_FILE,
     size_bytes: 13_418_787,
     sha256: "92f0b7785e64fc9090106a241cf4c1eb97472824558272751b88a2a4476d3a08",
-    urls: &[KO_REC_GITHUB, KO_REC_HF],
+    urls: &[KO_REC_HF],
 };
 #[allow(dead_code)]
 const KO_DICT: ModelFile = ModelFile {
     name: KO_DICT_FILE,
     size_bytes: 96_039,
     sha256: "f757fa1c40e99edcf27e9cce879b93eb2a51fa46f5ef39095689b8c37dd75998",
-    urls: &[KO_DICT_GITHUB, KO_DICT_HF],
+    urls: &[KO_DICT_HF],
 };
 #[allow(dead_code)]
 const CYR_REC: ModelFile = ModelFile {
     name: CYR_REC_FILE,
     size_bytes: 8_048_799,
     sha256: "5371ee1ddaa7983cc62d0818d99e982b6804638c85e4f960d59a574094e172e5",
-    urls: &[CYR_REC_GITHUB, CYR_REC_HF],
+    urls: &[CYR_REC_HF],
 };
 #[allow(dead_code)]
 const CYR_DICT: ModelFile = ModelFile {
     name: CYR_DICT_FILE,
     size_bytes: 6_991,
     sha256: "5c76cc91fa98410178a09f498db10050d0ec1634a660053d3005ab7be581f501",
-    urls: &[CYR_DICT_GITHUB, CYR_DICT_HF],
+    urls: &[CYR_DICT_HF],
 };
 #[allow(dead_code)]
 const TH_REC: ModelFile = ModelFile {
     name: TH_REC_FILE,
     size_bytes: 7_891_015,
     sha256: "27618be66018f8598ac0a526a593f9f1cebf794e7eded93428e8fb016e537f5f",
-    urls: &[TH_REC_GITHUB, TH_REC_HF],
+    urls: &[TH_REC_HF],
 };
 #[allow(dead_code)]
 const TH_DICT: ModelFile = ModelFile {
     name: TH_DICT_FILE,
     size_bytes: 4_667,
     sha256: "f6ba7fefc38ca1ff398ddafa75d67d16e0b3757c4e6c833adffee98a981766c9",
-    urls: &[TH_DICT_GITHUB, TH_DICT_HF],
+    urls: &[TH_DICT_HF],
 };
 
 #[allow(dead_code)]
@@ -401,6 +371,73 @@ fn file_has_expected_sha256(path: &std::path::Path, expected_hex: &str) -> bool 
     std::fs::read(path).is_ok_and(|bytes| verify_sha256_bytes(&bytes, expected_hex))
 }
 
+#[cfg(not(target_os = "macos"))]
+static INSTALL_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(std::path::PathBuf, u8)>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(not(target_os = "macos"))]
+fn install_cache() -> &'static std::sync::Mutex<Option<(std::path::PathBuf, u8)>> {
+    INSTALL_CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn file_present_with_size(dir: &std::path::Path, f: &ModelFile) -> bool {
+    dir.join(f.name)
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == f.size_bytes)
+}
+
+/// Quét đĩa một lần: bit `0..=4` = gói theo [`OcrLangPack::ALL`] cài đủ
+/// det+rec+dict đúng `size_bytes`; bit `5` = detector có mặt đúng kích thước.
+#[cfg(not(target_os = "macos"))]
+fn scan_install_mask(dir: &std::path::Path) -> u8 {
+    let mut mask: u8 = 0;
+    let det = det_model_file();
+    let det_ok = file_present_with_size(dir, det);
+    if det_ok {
+        mask |= 1 << 5;
+    }
+    for (i, pack) in OcrLangPack::ALL.iter().enumerate() {
+        let ok = det_ok
+            && file_present_with_size(dir, rec_model_file(*pack))
+            && file_present_with_size(dir, dict_model_file(*pack));
+        if ok {
+            mask |= 1 << i;
+        }
+    }
+    mask
+}
+
+/// Bitmask trạng thái cài đặt từ RAM (0 syscall khi cache khớp `model_dir()`);
+/// chỉ quét đĩa khi cache rỗng hoặc thư mục mô hình đổi.
+#[cfg(not(target_os = "macos"))]
+fn cached_install_mask() -> u8 {
+    let dir = model_dir();
+    let mut guard = install_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &*guard {
+        Some((cached_dir, mask)) if *cached_dir == dir => *mask,
+        _ => {
+            let mask = scan_install_mask(&dir);
+            *guard = Some((dir, mask));
+            mask
+        }
+    }
+}
+
+/// Làm mới cache trạng thái cài đặt (gọi sau tải/xoá mô hình). macOS no-op.
+pub fn invalidate_install_cache() {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut guard = install_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+}
+
 /// Kiểm tra một gói ngôn ngữ đã cài đủ detector+rec+dict đúng kích thước
 /// kỳ vọng chưa. macOS luôn coi như đã cài (Apple Vision đa ngôn ngữ có sẵn).
 pub fn is_pack_installed(pack: OcrLangPack) -> bool {
@@ -411,14 +448,11 @@ pub fn is_pack_installed(pack: OcrLangPack) -> bool {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let dir = model_dir();
-        [det_model_file(), rec_model_file(pack), dict_model_file(pack)]
+        let idx = OcrLangPack::ALL
             .iter()
-            .all(|f| {
-                dir.join(f.name)
-                    .metadata()
-                    .is_ok_and(|m| m.is_file() && m.len() == f.size_bytes)
-            })
+            .position(|p| *p == pack)
+            .unwrap_or(usize::MAX);
+        idx != usize::MAX && cached_install_mask() & (1u8 << idx) != 0
     }
 }
 
@@ -465,6 +499,7 @@ pub fn capability() -> OcrCapability {
 /// Giải phóng mọi session ONNX đã nạp trong RAM (gọi sau khi tải/xoá mô hình
 /// để lần OCR tiếp theo nạp lại mô hình mới).
 pub fn clear_runtime_cache() {
+    invalidate_install_cache();
     #[cfg(not(target_os = "macos"))]
     {
         if let Ok(mut g) = runtime_cache().lock() {
@@ -589,6 +624,7 @@ where
     }
 
     clear_runtime_cache();
+    invalidate_install_cache();
     Ok(())
 }
 
@@ -666,10 +702,12 @@ pub fn delete_pack(pack: OcrLangPack) -> Result<(), String> {
         let _ = std::fs::remove_file(dir.join(file.name));
         let _ = std::fs::remove_file(dir.join(format!("{}.tmp", file.name)));
     }
+    invalidate_install_cache();
     if installed_packs().is_empty() {
         let det = det_model_file();
         let _ = std::fs::remove_file(dir.join(det.name));
         let _ = std::fs::remove_file(dir.join(format!("{}.tmp", det.name)));
+        invalidate_install_cache();
     }
     Ok(())
 }
@@ -682,6 +720,7 @@ pub fn delete_models() -> Result<(), String> {
         let _ = std::fs::remove_file(dir.join(file.name));
         let _ = std::fs::remove_file(dir.join(format!("{}.tmp", file.name)));
     }
+    invalidate_install_cache();
     Ok(())
 }
 
@@ -1027,7 +1066,7 @@ fn recognize_macos_with_lang(
     choice: OcrLangChoice,
 ) -> Result<Vec<OcrLine>, String> {
     use objc2::rc::{Retained, autoreleasepool};
-    use objc2::runtime::AnyObject;
+    use objc2::runtime::{AnyObject, NSObjectProtocol as _};
     use objc2::AnyThread as _;
     use objc2_foundation::{NSArray, NSData, NSDictionary, NSString};
     use objc2_vision::{
@@ -1077,6 +1116,11 @@ fn recognize_macos_with_lang(
             let lang_strs: Vec<_> = codes.iter().map(|c| NSString::from_str(c)).collect();
             let langs = NSArray::from_retained_slice(&lang_strs);
             request.setRecognitionLanguages(&langs);
+            if choice == OcrLangChoice::Auto
+                && request.respondsToSelector(objc2::sel!(setAutomaticallyDetectsLanguage:))
+            {
+                request.setAutomaticallyDetectsLanguage(true);
+            }
         }
 
         let req_super: Retained<VNRequest> =
@@ -1105,8 +1149,7 @@ fn recognize_macos_with_lang(
                     rect.size.width,
                     rect.size.height,
                 );
-                #[allow(clippy::cast_possible_truncation)]
-                let confidence = candidate.confidence() as f32;
+                let confidence = candidate.confidence();
                 lines.push(OcrLine {
                     text,
                     bbox_norm: bbox,
@@ -1551,6 +1594,10 @@ mod tests {
             assert!(!f.urls.is_empty());
             for url in f.urls {
                 assert!(url.starts_with("https://"), "URL không https: {url}");
+                assert!(
+                    !url.contains("ocr-models-v1"),
+                    "URL manifest không được chứa tag ocr-models-v1: {url}"
+                );
             }
             names.push(f.name);
         }
@@ -1687,10 +1734,44 @@ mod tests {
             assert!(!f.urls.is_empty());
             for url in f.urls {
                 assert!(url.starts_with("https://"), "URL không https: {url}");
+                assert!(
+                    !url.contains("ocr-models-v1"),
+                    "URL manifest không được chứa tag ocr-models-v1: {url}"
+                );
             }
             names.push(f.name);
         }
         names.sort_unstable();
         assert_eq!(names, vec![DET_FILE, REC_FILE, DICT_FILE]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn invalidate_install_cache_refreshes_cached_mask() {
+        let dir = model_dir();
+        invalidate_install_cache();
+        let expected = scan_install_mask(&dir);
+        assert_eq!(cached_install_mask(), expected);
+        // Nhuộm cache bằng bitmask sai (đảo mọi bit hợp lệ): đọc từ RAM phải
+        // trả đúng sentinel cho tới khi invalidate.
+        let sentinel = expected ^ 0x3f;
+        {
+            let mut guard = install_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some((dir.clone(), sentinel));
+        }
+        assert_eq!(cached_install_mask(), sentinel);
+        invalidate_install_cache();
+        assert_eq!(cached_install_mask(), expected);
+        // is_pack_installed nhất quán với bitmask đã làm mới.
+        for (i, pack) in OcrLangPack::ALL.iter().enumerate() {
+            assert_eq!(
+                is_pack_installed(*pack),
+                expected & (1u8 << i) != 0,
+                "gói {pack:?}"
+            );
+        }
+        invalidate_install_cache();
     }
 }

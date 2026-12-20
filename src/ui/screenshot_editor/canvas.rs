@@ -170,28 +170,28 @@ enum PaintKind {
     BlurRect { x: f32, y: f32, w: f32, h: f32 },
 }
 
-fn to_paint(ann: &Annotation, rx: f32, ry: f32) -> Option<PaintAnn> {
+fn to_paint(ann: &Annotation, ox: f32, oy: f32, rx: f32, ry: f32) -> Option<PaintAnn> {
     let col = hex(ann.color_rgb);
     let sw = stroke_width(ann.size_level) * rx;
-    let p = |x: f32, y: f32| (x * rx, y * ry);
+    let p = |x: f32, y: f32| (ox + x * rx, oy + y * ry);
     let kind = match &ann.kind {
         AnnotationKind::Blur { x1, y1, x2, y2, .. } => PaintKind::BlurRect {
-            x: x1.min(*x2) * rx,
-            y: y1.min(*y2) * ry,
+            x: ox + x1.min(*x2) * rx,
+            y: oy + y1.min(*y2) * ry,
             w: (x2 - x1).abs() * rx,
             h: (y2 - y1).abs() * ry,
         },
         AnnotationKind::Rect { x1, y1, x2, y2 } => PaintKind::Rect {
-            x: x1.min(*x2) * rx,
-            y: y1.min(*y2) * ry,
+            x: ox + x1.min(*x2) * rx,
+            y: oy + y1.min(*y2) * ry,
             w: (x2 - x1).abs() * rx,
             h: (y2 - y1).abs() * ry,
             width: sw,
             color: col,
         },
         AnnotationKind::Ellipse { x1, y1, x2, y2 } => PaintKind::Ellipse {
-            x: x1.min(*x2) * rx,
-            y: y1.min(*y2) * ry,
+            x: ox + x1.min(*x2) * rx,
+            y: oy + y1.min(*y2) * ry,
             w: (x2 - x1).abs() * rx,
             h: (y2 - y1).abs() * ry,
             width: sw,
@@ -222,8 +222,8 @@ fn to_paint(ann: &Annotation, rx: f32, ry: f32) -> Option<PaintAnn> {
         AnnotationKind::SpeechBubble { x, y, w, h, tail_x, tail_y, style, .. } => {
             let (bg, border, _) = bubble_colors(*style, ann.color_rgb);
             PaintKind::Bubble {
-                x: x * rx,
-                y: y * ry,
+                x: ox + x * rx,
+                y: oy + y * ry,
                 w: w * rx,
                 h: h * ry,
                 tail: p(*tail_x, *tail_y),
@@ -253,8 +253,9 @@ pub fn build_canvas(
     vp_h: f32,
     pal: Palette,
 ) -> gpui::AnyElement {
-    let rx = if state.img_w > 0.0 { vp_w / state.img_w } else { 1.0 };
-    let ry = if state.img_h > 0.0 { vp_h / state.img_h } else { 1.0 };
+    let (ox, oy, rw, rh) = state.image_rect(vp_w, vp_h);
+    let rx = if state.img_w > 0.0 { rw / state.img_w } else { 1.0 };
+    let ry = if state.img_h > 0.0 { rh / state.img_h } else { 1.0 };
     let sel = state.visible_selection_log(vp_w, vp_h);
     let sel_xywh = sel.map(|s| (s.x, s.y, s.w, s.h));
     let has_final_sel = state.selection.is_some();
@@ -263,7 +264,7 @@ pub fn build_canvas(
             .handle_points()
             .unwrap_or_default()
             .into_iter()
-            .map(|(_, hx, hy)| (hx * rx, hy * ry))
+            .map(|(_, hx, hy)| (ox + hx * rx, oy + hy * ry))
             .collect()
     } else {
         Vec::new()
@@ -271,10 +272,10 @@ pub fn build_canvas(
     let mut anns: Vec<PaintAnn> = state
         .annotations
         .iter()
-        .filter_map(|a| to_paint(a, rx, ry))
+        .filter_map(|a| to_paint(a, ox, oy, rx, ry))
         .collect();
     if let Some(draft) = &state.draft {
-        if let Some(p) = to_paint(draft, rx, ry) {
+        if let Some(p) = to_paint(draft, ox, oy, rx, ry) {
             anns.push(p);
         }
     }
@@ -284,9 +285,11 @@ pub fn build_canvas(
             .annotation(id)
             .and_then(|ann| match &ann.kind {
                 AnnotationKind::SpeechBubble { tail_x, tail_y, .. } => {
-                    Some((*tail_x * rx, *tail_y * ry))
+                    Some((ox + *tail_x * rx, oy + *tail_y * ry))
                 }
-                AnnotationKind::StepNumber { tail: Some(t), .. } => Some((t.0 * rx, t.1 * ry)),
+                AnnotationKind::StepNumber { tail: Some(t), .. } => {
+                    Some((ox + t.0 * rx, oy + t.1 * ry))
+                }
                 _ => None,
             })
     });
@@ -296,7 +299,7 @@ pub fn build_canvas(
     let bubble_rect = |id: u64| {
         state.annotation(id).and_then(|ann| match &ann.kind {
             AnnotationKind::SpeechBubble { x, y, w, h, .. } => {
-                Some((*x * rx, *y * ry, *w * rx, *h * ry))
+                Some((ox + *x * rx, oy + *y * ry, *w * rx, *h * ry))
             }
             _ => None,
         })
@@ -492,8 +495,9 @@ pub fn annotation_labels(
     vp_w: f32,
     vp_h: f32,
 ) -> Vec<gpui::AnyElement> {
-    let rx = if state.img_w > 0.0 { vp_w / state.img_w } else { 1.0 };
-    let ry = if state.img_h > 0.0 { vp_h / state.img_h } else { 1.0 };
+    let (ox, oy, rw, rh) = state.image_rect(vp_w, vp_h);
+    let rx = if state.img_w > 0.0 { rw / state.img_w } else { 1.0 };
+    let ry = if state.img_h > 0.0 { rh / state.img_h } else { 1.0 };
     let mut out: Vec<gpui::AnyElement> = Vec::new();
     let editing = state.editing_text_id;
     for ann in &state.annotations {
@@ -509,8 +513,8 @@ pub fn annotation_labels(
                 out.push(
                     div()
                         .absolute()
-                        .left(px(x * rx))
-                        .top(px(y * ry))
+                        .left(px(ox + x * rx))
+                        .top(px(oy + y * ry))
                         .child(
                             div()
                                 .text_size(px(fs))
@@ -539,8 +543,8 @@ pub fn annotation_labels(
                 out.push(
                     div()
                         .absolute()
-                        .left(px(x * rx + pad))
-                        .top(px(y * ry + pad))
+                        .left(px(ox + x * rx + pad))
+                        .top(px(oy + y * ry + pad))
                         .w(px((w * rx - pad * 2.0).max(24.0)))
                         .child(
                             div()
@@ -562,8 +566,8 @@ pub fn annotation_labels(
                 out.push(
                     div()
                         .absolute()
-                        .left(px(cx * rx - r))
-                        .top(px(cy * ry - r))
+                        .left(px(ox + cx * rx - r))
+                        .top(px(oy + cy * ry - r))
                         .w(px(r * 2.0))
                         .h(px(r * 2.0))
                         .flex()

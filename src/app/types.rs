@@ -2757,7 +2757,9 @@ pub enum AppEvent {
 #[derive(Clone, Debug)]
 pub struct ScreenshotSession {
     pub session_id: u64,
+    pub session_gen: u64,
     pub screen: std::sync::Arc<crate::system::screenshot::CapturedScreen>,
+    pub bg_preview: Option<std::sync::Arc<gpui::RenderImage>>,
     pub exclude_zalux: bool,
     pub target_thread_id: Option<String>,
 }

@@ -122,29 +122,34 @@ impl ScreenshotEditorView {
             session.screen.width.max(1) as f32,
             session.screen.height.max(1) as f32,
         );
-        // Bản preview GPU: downscale riêng khi vượt 4096 (Vulkan
-        // maxImageDimension2D), còn `session.screen.rgba` giữ nguyên gốc
-        // 100% cho kính lúp và rasterize.
-        let (bg_w, bg_h, bg_raw) = {
-            let w = session.screen.width;
-            let h = session.screen.height;
-            if w.max(h) > 4096 {
-                let s = 4096.0 / w.max(h) as f32;
-                let nw = ((w as f32 * s).round() as u32).max(1);
-                let nh = ((h as f32 * s).round() as u32).max(1);
-                let raw = image::imageops::resize(
-                    &session.screen.rgba,
-                    nw,
-                    nh,
-                    image::imageops::FilterType::Triangle,
-                )
-                .into_raw();
-                (nw, nh, raw)
-            } else {
-                (w, h, session.screen.rgba.clone().into_raw())
+        // Bản preview GPU đã dựng ở nền (`main.rs` spawn_blocking, tối đa
+        // 4096) — dùng trực tiếp, không resize/swizzle ảnh lớn trên luồng UI.
+        // Chỉ khi thiếu (session cũ) mới fallback dựng tại đây.
+        let bg_image = match session.bg_preview.clone() {
+            Some(img) => Some(img),
+            None => {
+                let (bg_w, bg_h, bg_raw) = {
+                    let w = session.screen.width;
+                    let h = session.screen.height;
+                    if w.max(h) > 4096 {
+                        let s = 4096.0 / w.max(h) as f32;
+                        let nw = ((w as f32 * s).round() as u32).max(1);
+                        let nh = ((h as f32 * s).round() as u32).max(1);
+                        let raw = image::imageops::resize(
+                            &session.screen.rgba,
+                            nw,
+                            nh,
+                            image::imageops::FilterType::Triangle,
+                        )
+                        .into_raw();
+                        (nw, nh, raw)
+                    } else {
+                        (w, h, session.screen.rgba.clone().into_raw())
+                    }
+                };
+                media_cache::render_image_from_rgba(bg_w, bg_h, bg_raw)
             }
         };
-        let bg_image = media_cache::render_image_from_rgba(bg_w, bg_h, bg_raw);
 
         let mut subs: Vec<Subscription> = Vec::new();
         // Esc trong lúc gõ chữ inline: ô Input đang giữ focus nên keydown
@@ -213,11 +218,12 @@ impl ScreenshotEditorView {
     }
 
     /// Dung sai bắt tay cầm/annotation theo pixel ảnh (10px logical).
-    fn tol_img(&self, vp_w: f32) -> f32 {
-        10.0 * (self.state.img_w / vp_w.max(1.0))
+    fn tol_img(&self, vp_w: f32, vp_h: f32) -> f32 {
+        let (_, _, rw, _) = self.state.image_rect(vp_w, vp_h);
+        10.0 * (self.state.img_w / rw.max(1.0))
     }
 
-    fn point_in_toolbar_rects(&self, lp: (f32, f32), vp_w: f32, vp_h: f32) -> bool {
+    fn point_in_toolbar_rects(&self, lp: (f32, f32), vp_w: f32, vp_h: f32, ocr_enabled: bool) -> bool {
         let Some(sel) = self.state.selection_log(vp_w, vp_h) else {
             return false;
         };
@@ -228,12 +234,17 @@ impl ScreenshotEditorView {
             return true;
         }
         let (ox, oy) = compute_corner_anchor(sel, vp_w, vp_h, toolbar::OCR_W, toolbar::OCR_H, Corner::TopRight);
-        if lp.0 >= ox && lp.0 <= ox + toolbar::OCR_W && lp.1 >= oy && lp.1 <= oy + toolbar::OCR_H {
+        if ocr_enabled
+            && lp.0 >= ox
+            && lp.0 <= ox + toolbar::OCR_W
+            && lp.1 >= oy
+            && lp.1 <= oy + toolbar::OCR_H
+        {
             return true;
         }
         // Popup OCR đang mở cũng là vùng "trừ" để kính lúp không đè lên và
         // cuộn chuột trong Textarea không đổi zoom kính lúp.
-        if self.ocr_popup.is_open() {
+        if ocr_enabled && self.ocr_popup.is_open() {
             let pw = ocr_popup_width(vp_w);
             let (pxx, pyy) = compute_ocr_popup_anchor(
                 ox + toolbar::OCR_W - pw,
@@ -560,6 +571,9 @@ impl ScreenshotEditorView {
     /// tiêu thụ để có Window dựng Textarea). Bấm lại khi popup đang mở thì
     /// đóng popup (toggle).
     pub fn trigger_ocr(&mut self, cx: &mut Context<Self>) {
+        if !self.store.read(cx).shell_settings.ocr_enabled {
+            return;
+        }
         if self.state.selection.is_none() {
             return;
         }
@@ -724,6 +738,8 @@ impl ScreenshotEditorView {
         let anns = self.state.annotations.clone();
         let screen = self.session.screen.clone();
         let scale = screen.scale_factor.max(1.0);
+        let expected_session_gen = self.session.session_gen;
+        let target_thread_id = self.session.target_thread_id.clone();
         let store = self.store.clone();
         // Gỡ cửa sổ fullscreen và khôi phục Zalux (nếu ẩn) ngay lập tức trước
         // khi chạy rasterize/hộp thoại lưu ở nền.
@@ -763,6 +779,8 @@ impl ScreenshotEditorView {
                             store.clone(),
                             img,
                             false,
+                            expected_session_gen,
+                            target_thread_id.clone(),
                             cx,
                         );
                     }
@@ -771,6 +789,8 @@ impl ScreenshotEditorView {
                             store.clone(),
                             img,
                             true,
+                            expected_session_gen,
+                            target_thread_id.clone(),
                             cx,
                         );
                     }
@@ -843,7 +863,7 @@ impl ScreenshotEditorView {
 
         let shift = ev.modifiers.shift;
         let _ = shift;
-        let tol = self.tol_img(vp_w);
+        let tol = self.tol_img(vp_w, vp_h);
 
         if self.state.selection.is_none() {
             self.drag = Some(Drag::CreateSelection {
@@ -1023,7 +1043,8 @@ impl ScreenshotEditorView {
                 } else {
                     self.state.snapshot();
                     self.state.selected_ann_id = None;
-                    let s = (self.state.img_w / vp_w.max(1.0)).max(0.25);
+                    let (_, _, rw, _) = self.state.image_rect(vp_w, vp_h);
+                    let s = (self.state.img_w / rw.max(1.0)).max(0.25);
                     let bw = 210.0 * s;
                     let bh = 64.0 * s;
                     let bx = (ix + 10.0 * s).clamp(0.0, (self.state.img_w - bw).max(0.0));
@@ -1103,7 +1124,8 @@ impl ScreenshotEditorView {
                 self.state.set_annotation_tail(id, ix, iy);
             }
             Drag::ResizeBubble { id } => {
-                let s = (self.state.img_w / vp_w.max(1.0)).max(0.25);
+                let (_, _, rw, _) = self.state.image_rect(vp_w, vp_h);
+                let s = (self.state.img_w / rw.max(1.0)).max(0.25);
                 self.state.resize_bubble(id, ix, iy, 84.0 * s, 40.0 * s);
             }
             Drag::DrawShape { start_img } => {
@@ -1152,7 +1174,8 @@ impl ScreenshotEditorView {
                 let dist_log = (lp.0 - start_log.0).hypot(lp.1 - start_log.1);
                 if dist_log > 16.0 {
                     let (img_w, img_h) = (self.state.img_w, self.state.img_h);
-                    let s = (img_w / vp_w.max(1.0)).max(0.25);
+                    let (_, _, rw, _) = self.state.image_rect(vp_w, vp_h);
+                    let s = (img_w / rw.max(1.0)).max(0.25);
                     let x0 = start_img.0.min(ix);
                     let y0 = start_img.1.min(iy);
                     let w = (ix - start_img.0).abs().max(70.0 * s);
@@ -1264,8 +1287,9 @@ impl ScreenshotEditorView {
             return;
         }
         let (vp_w, vp_h) = Self::vp_dims(window);
+        let ocr_enabled = self.store.read(cx).shell_settings.ocr_enabled;
         if let Some(lp) = self.hover_log {
-            if self.point_in_toolbar_rects(lp, vp_w, vp_h) {
+            if self.point_in_toolbar_rects(lp, vp_w, vp_h, ocr_enabled) {
                 return;
             }
         }
@@ -1422,8 +1446,9 @@ impl ScreenshotEditorView {
         let id = self.state.editing_text_id?;
         let input = self.text_input.clone()?;
         let ann = self.state.annotation(id)?;
-        let rx = vp_w / self.state.img_w.max(1.0);
-        let ry = vp_h / self.state.img_h.max(1.0);
+        let (ox, oy, rw, rh) = self.state.image_rect(vp_w, vp_h);
+        let rx = rw / self.state.img_w.max(1.0);
+        let ry = rh / self.state.img_h.max(1.0);
         match &ann.kind {
             AnnotationKind::SpeechBubble { x, y, w, h, style, .. } => {
                 let pad = 10.0 * rx;
@@ -1432,8 +1457,8 @@ impl ScreenshotEditorView {
                 Some(
                     div()
                         .absolute()
-                        .left(px(x * rx + pad))
-                        .top(px(y * ry + pad))
+                        .left(px(ox + x * rx + pad))
+                        .top(px(oy + y * ry + pad))
                         .w(px((w * rx - pad * 2.0).max(40.0)))
                         .h(px((h * ry - pad * 2.0).max(24.0)))
                         .bg(gpui::transparent_black())
@@ -1456,8 +1481,8 @@ impl ScreenshotEditorView {
             AnnotationKind::Text { x, y, .. } => {
                 let fs = font_size(ann.size_level) * rx;
                 let w_log = 280.0f32;
-                let lx = (x * rx).clamp(4.0, (vp_w - w_log - 4.0).max(4.0));
-                let ly = (y * ry).clamp(4.0, (vp_h - 46.0).max(4.0));
+                let lx = (ox + x * rx).clamp(4.0, (vp_w - w_log - 4.0).max(4.0));
+                let ly = (oy + y * ry).clamp(4.0, (vp_h - 46.0).max(4.0));
                 Some(
                     div()
                         .absolute()
@@ -1493,8 +1518,9 @@ impl ScreenshotEditorView {
         vp_w: f32,
         vp_h: f32,
     ) -> Vec<AnyElement> {
-        let rx = vp_w / self.state.img_w.max(1.0);
-        let ry = vp_h / self.state.img_h.max(1.0);
+        let (ox, oy, rw, rh) = self.state.image_rect(vp_w, vp_h);
+        let rx = rw / self.state.img_w.max(1.0);
+        let ry = rh / self.state.img_h.max(1.0);
         let scale = self.session.screen.scale_factor.max(1.0);
         let mut out: Vec<AnyElement> = Vec::new();
         let anns: Vec<Annotation> = self.state.annotations.clone();
@@ -1555,8 +1581,8 @@ impl ScreenshotEditorView {
                 out.push(
                     div()
                         .absolute()
-                        .left(px(rect.x * rx))
-                        .top(px(rect.y * ry))
+                        .left(px(ox + rect.x * rx))
+                        .top(px(oy + rect.y * ry))
                         .child(
                             img(ImageSource::Render(preview_img))
                                 .w(px(rect.w * rx))
@@ -1578,7 +1604,7 @@ impl Render for ScreenshotEditorView {
             self.focused_once = true;
             window.focus(&self.focus_handle, cx);
         }
-        let (lang, pal, default_send, show_loupe_pref, ocr_rev) = {
+        let (lang, pal, default_send, show_loupe_pref, ocr_rev, ocr_enabled) = {
             let s = self.store.read(cx);
             (
                 s.lang(),
@@ -1586,8 +1612,17 @@ impl Render for ScreenshotEditorView {
                 s.shell_settings.screenshot_default_send,
                 s.shell_settings.screenshot_show_loupe,
                 s.ocr_model_rev,
+                s.shell_settings.ocr_enabled,
             )
         };
+        if !ocr_enabled
+            && (self.ocr_popup.is_open() || self.ocr_pending_run || self.state.ocr_busy)
+        {
+            self.ocr_popup.close();
+            self.ocr_seq = self.ocr_seq.wrapping_add(1);
+            self.ocr_pending_run = false;
+            self.state.ocr_busy = false;
+        }
         let (vp_w, vp_h) = Self::vp_dims(window);
         let view_entity = cx.entity().clone();
 
@@ -1653,21 +1688,22 @@ impl Render for ScreenshotEditorView {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.on_key_down(ev, window, cx);
             }))
-            .bg(pal.bg);
+            .bg(gpui::rgb(0x090b10));
 
         if self.state.selection.is_none() {
             root = root.cursor(gpui::CursorStyle::Crosshair);
         }
 
-        // Nền ảnh chụp (preview GPU).
+        // Nền ảnh chụp (preview GPU) trong khung contain giữ tỷ lệ.
+        let (img_ox, img_oy, img_rw, img_rh) = self.state.image_rect(vp_w, vp_h);
         if let Some(bg) = self.bg_image.clone() {
             root = root.child(
                 div()
                     .absolute()
-                    .left_0()
-                    .top_0()
-                    .w_full()
-                    .h_full()
+                    .left(px(img_ox))
+                    .top(px(img_oy))
+                    .w(px(img_rw))
+                    .h(px(img_rh))
                     .child(
                         img(ImageSource::Render(bg))
                             .w_full()
@@ -1737,7 +1773,10 @@ impl Render for ScreenshotEditorView {
             && self.state.editing_text_id.is_none()
             && self.hover_log.is_some()
             && matches!(self.drag, None | Some(Drag::CreateSelection { .. }))
-            && !self.hover_log.map(|lp| self.point_in_toolbar_rects(lp, vp_w, vp_h)).unwrap_or(false);
+            && !self
+                .hover_log
+                .map(|lp| self.point_in_toolbar_rects(lp, vp_w, vp_h, ocr_enabled))
+                .unwrap_or(false);
         if show_loupe {
             if let Some(el) = canvas::build_loupe(
                 &self.state,
@@ -1760,19 +1799,21 @@ impl Render for ScreenshotEditorView {
                 toolbar::OCR_W,
                 toolbar::OCR_H,
             ) {
-                root = root.child(
-                    div()
-                        .absolute()
-                        .left(px(ox))
-                        .top(px(oy))
-                        .child(toolbar::render_ocr_pill(
-                            view_entity.clone(),
-                            pal,
-                            lang,
-                            self.state.ocr_busy,
-                        )),
-                );
-                if self.ocr_popup.is_open() {
+                if ocr_enabled {
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px(ox))
+                            .top(px(oy))
+                            .child(toolbar::render_ocr_pill(
+                                view_entity.clone(),
+                                pal,
+                                lang,
+                                self.state.ocr_busy,
+                            )),
+                    );
+                }
+                if ocr_enabled && self.ocr_popup.is_open() {
                     let pw = ocr_popup_width(vp_w);
                     let (pop_x, pop_y) = compute_ocr_popup_anchor(
                         ox + toolbar::OCR_W - pw,
