@@ -28,6 +28,7 @@ pub mod rich;
 pub mod rows;
 pub mod send_card_modal;
 pub mod settings;
+pub mod screenshot_editor;
 pub mod sidebar;
 pub mod sidebar_edge;
 pub mod contact_manager;

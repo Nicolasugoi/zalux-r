@@ -177,6 +177,13 @@ struct LightboxWinSlot {
     opening: bool,
 }
 
+#[derive(Default)]
+struct ScreenshotWinSlot {
+    handle: Option<WindowHandle<Root>>,
+    opening: bool,
+    session_id: u64,
+}
+
 /// Mở cửa sổ lightbox riêng (ảnh/video toàn cảnh như Zalo Web) và đồng bộ vòng đời
 /// theo `store.lightbox`: mở khi có lightbox, đóng + lưu hình học khi đóng.
 fn sync_lightbox_window(
@@ -345,17 +352,124 @@ fn sync_lightbox_window(
     }
 }
 
-/// Đồng bộ phiên chụp màn hình (Slice S6): khi `store.screenshot_session` có dữ liệu,
-/// đính kèm ảnh PNG vào khung chat hiện tại rồi đóng phiên (tự khôi phục cửa sổ chính
-/// nếu chụp ở chế độ ẩn Zalux). Slice S7 sẽ thay thân hàm này để mở cửa sổ
-/// `ScreenshotEditorView` toàn màn hình thay cho luồng đính kèm trực tiếp.
-fn sync_screenshot_window(store: &Entity<app::AppStore>, cx: &mut App) {
-    let Some(session) = store.read(cx).screenshot_session.clone() else {
-        return;
-    };
-    let rgba = session.screen.rgba.clone();
-    app::screenshot_actions::complete_screenshot_send_or_attach(store.clone(), rgba, false, cx);
-    app::screenshot_actions::close_screenshot_session(store.clone(), cx);
+/// Đồng bộ cửa sổ editor chụp màn hình toàn màn hình theo `store.screenshot_session`:
+/// mở cửa sổ `zalux-r-screenshot` chứa `ScreenshotEditorView` khi có phiên,
+/// đóng cửa sổ khi phiên kết thúc. Đóng cửa sổ (nút X/hệ thống) luôn gọi
+/// `close_screenshot_session` để khôi phục cửa sổ chính nếu chụp ẩn Zalux.
+fn sync_screenshot_window(
+    store: &Entity<app::AppStore>,
+    slot: &Rc<RefCell<ScreenshotWinSlot>>,
+    cx: &mut App,
+) {
+    match store.read(cx).screenshot_session.clone() {
+        Some(session) => {
+            {
+                let s = slot.borrow();
+                if s.session_id == session.session_id && (s.handle.is_some() || s.opening) {
+                    return;
+                }
+            }
+            slot.borrow_mut().opening = true;
+            slot.borrow_mut().session_id = session.session_id;
+            let display_bounds = cx
+                .primary_display()
+                .map(|d| d.bounds())
+                .unwrap_or_else(|| {
+                    Bounds::centered(None, ui::zoom::unscaled_window_size(1280.0, 720.0), cx)
+                });
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Fullscreen(display_bounds)),
+                titlebar: None,
+                window_decorations: Some(WindowDecorations::Client),
+                focus: true,
+                show: true,
+                is_resizable: false,
+                is_minimizable: false,
+                app_id: Some("zalux-r-screenshot".to_string()),
+                ..Default::default()
+            };
+            let store_entity = store.clone();
+            let slot_open = slot.clone();
+            let session_open = session.clone();
+            let open_task = cx.open_window(opts, move |window, cx| {
+                let store_close = store_entity.clone();
+                let slot_close = slot_open.clone();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    {
+                        let mut s = slot_close.borrow_mut();
+                        s.handle = None;
+                        s.opening = false;
+                    }
+                    app::screenshot_actions::close_screenshot_session(store_close.clone(), cx);
+                    true
+                });
+                let view = cx.new(|cx| {
+                    ui::screenshot_editor::ScreenshotEditorView::new(
+                        store_entity.clone(),
+                        session_open.clone(),
+                        window,
+                        cx,
+                    )
+                });
+                cx.new(|cx| Root::new(view, window, cx))
+            });
+            let slot_spawn = slot.clone();
+            let store_flag = store.clone();
+            let sid = session.session_id;
+            cx.spawn(async move |cx: &mut AsyncApp| match open_task.await {
+                Ok(handle) => {
+                    let still_open =
+                        store_flag.update(cx, |s, _cx| {
+                            s.screenshot_session
+                                .as_ref()
+                                .is_some_and(|sess| sess.session_id == sid)
+                        });
+                    let mut sl = slot_spawn.borrow_mut();
+                    sl.opening = false;
+                    if still_open {
+                        sl.handle = Some(handle);
+                    } else {
+                        drop(sl);
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                }
+                Err(err) => {
+                    tracing::error!("Không thể mở cửa sổ editor chụp màn hình: {err:?}");
+                    slot_spawn.borrow_mut().opening = false;
+                    let store_err = store_flag.clone();
+                    cx.update(|cx| {
+                        let lang = store_err.read(cx).lang();
+                        let msg = if lang.is_en() {
+                            "Could not open the screenshot editor."
+                        } else {
+                            "Không mở được trình chỉnh sửa ảnh chụp."
+                        };
+                        store_err.update(cx, |s, cx| {
+                            s.show_toast(msg.to_string(), true, cx);
+                        });
+                        app::screenshot_actions::close_screenshot_session(
+                            store_err.clone(),
+                            cx,
+                        );
+                    });
+                }
+            })
+            .detach();
+        }
+        None => {
+            let handle = {
+                let mut s = slot.borrow_mut();
+                if !s.opening {
+                    s.handle.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(h) = handle {
+                let _ = h.update(cx, |_, window, _| window.remove_window());
+            }
+        }
+    }
 }
 
 fn save_lightbox_bounds(window: &mut gpui::Window) {
@@ -888,6 +1002,8 @@ fn main() {
             Rc::new(RefCell::new(None));
         let active_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
         let lightbox_win: Rc<RefCell<LightboxWinSlot>> = Rc::new(RefCell::new(LightboxWinSlot::default()));
+        let screenshot_win: Rc<RefCell<ScreenshotWinSlot>> =
+            Rc::new(RefCell::new(ScreenshotWinSlot::default()));
         // Đồng bộ cửa sổ lightbox riêng theo vòng đời `store.lightbox` (#105 mở rộng):
         // mở khi có lightbox, đóng (và lưu hình học) khi đóng.
         {
@@ -898,11 +1014,12 @@ fn main() {
             })
             .detach();
         }
-        // Đồng bộ phiên chụp màn hình theo `store.screenshot_session` (Slice S6).
+        // Đồng bộ cửa sổ editor chụp màn hình theo `store.screenshot_session`.
         {
             let ss_store = store.clone();
+            let ss_slot = screenshot_win.clone();
             cx.observe(&store, move |_, cx| {
-                sync_screenshot_window(&ss_store, cx);
+                sync_screenshot_window(&ss_store, &ss_slot, cx);
             })
             .detach();
         }
