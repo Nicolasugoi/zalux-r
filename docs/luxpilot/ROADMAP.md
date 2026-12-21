@@ -11,12 +11,12 @@ Status tags: `[x]` done · `[~]` in progress / partially ready · `[ ]` planned 
 - [x] Merge upstream Zalux `v1.4.0` (`b9cbe38`) into `luxpilot` (`8eb569f`), pass Linux/macOS/Windows CI, deploy `v1.4.0 + LuxPilot` Windows binary
 
 ## Phase 2 · Per-Conversation AI Permission Toggle (Next Up)
-- [ ] Add a compact composer toggle button next to `render_ai_pill` in `src/ui/composer.rs` visible on **all** conversations (no manual `luxpilot.json` editing)
-- [ ] Cycle 3 states persisted atomically to `luxpilot.json`:
-  - `Off` (`mode: "ignore"`) — private, default for unmapped chats
+- [x] Add a compact composer toggle button next to `render_ai_pill` in `src/ui/composer.rs` visible on **all** active non-Cloud/non-OA conversations (`6c0c6cd`, `6cf34db`)
+- [x] Cycle 3 states persisted atomically to `luxpilot.json`:
+  - `Off` (`mode: "ignore"`) — private, explicit override for `default_1on1_mode`
   - `Read` (`mode: "ingest_room"`, `source_tag: "muse_export"`) — readable by Muse/bridge, no `Real_estate` auto-suggest
   - `Reply` (`mode: "customer_chat"`) — readable + shows `AI Suggest` pill
-- [ ] Verify CI (Linux/macOS/Windows) and rebuild Windows artifact via GitHub Actions `release.yml` (`workflow_dispatch`, `build_windows=true`)
+- [~] Verify CI (`50892972656`: Linux & Windows passed, macOS auto-cancelled in queue) and rebuild Windows artifact via GitHub Actions `release.yml` (`workflow_dispatch`, `build_windows=true`)
 
 ## Phase 3 · Muse AI Export & Read/Scan Workflow
 - [x] Define export contract in `zalo-message-reading-and-scanning.md` (daily `YYYY-MM-DD.jsonl`, Asia/Saigon, atomic `manifest.json`, persistent cursor, attachments)

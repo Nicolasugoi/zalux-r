@@ -3,8 +3,12 @@
 Reverse-chronological log of LuxPilot customizations on branch `luxpilot`.
 
 ## 2026-12-22
+### Added
+- 3-state per-conversation AI permission toggle (`AI: Off` / `AI: Read` / `AI: Reply`, EN/VI localized) in `src/ui/composer.rs` and `src/luxpilot.rs` (`6c0c6cd`), backed by `config_write_lock()` + `mutate_and_save_config_at()` (shared with `PUT /api/bridge/routes` and `refresh_config_if_changed()`), non-blocking `cycle_active_thread_permission()`, and 2 unit tests.
+### Fixed
+- Resolved `E0500` borrow error in `apply_thread_route_mode` using `position()` + index mutation (`6cf34db`). CI run `50892972656`: Linux & Windows passed; macOS was auto-cancelled while queued (15 min timeout).
 ### Docs
-- Added `docs/luxpilot/` 5-file project-docs set (`PROJECT.md`, `ROADMAP.md`, `DECISIONS.md`, `CHANGELOG.md`, `HANDOFF.md`) and committed `zalo-message-reading-and-scanning.md` to branch `luxpilot` for cross-platform Gemini handoff.
+- Added `docs/luxpilot/` 5-file project-docs set (`PROJECT.md`, `ROADMAP.md`, `DECISIONS.md`, `CHANGELOG.md`, `HANDOFF.md`) and committed `zalo-message-reading-and-scanning.md` to branch `luxpilot` for cross-platform Gemini handoff (`672d446`).
 - Documented ADR-007 (composer 3-state AI permission toggle) and ADR-008 (stateless Muse AI chat management).
 
 ## 2026-12-21
