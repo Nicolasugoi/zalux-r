@@ -58,6 +58,14 @@ impl RouteMode {
             Self::Ignore => "ignore",
         }
     }
+
+    pub fn next_permission(self) -> Self {
+        match self {
+            Self::Ignore => Self::IngestRoom,
+            Self::IngestRoom => Self::CustomerChat,
+            Self::CustomerChat => Self::Ignore,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -316,6 +324,11 @@ struct RuntimeState {
 
 static RUNTIME: OnceLock<RuntimeState> = OnceLock::new();
 static WORKER_STARTED: OnceLock<()> = OnceLock::new();
+static CONFIG_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn config_write_lock() -> &'static Mutex<()> {
+    CONFIG_WRITE_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
@@ -493,6 +506,80 @@ fn load_or_init_config_at(path: &Path) -> LuxPilotConfig {
     }
 }
 
+fn mutate_and_save_config_at(
+    path: &Path,
+    cache: &Arc<RwLock<ConfigCache>>,
+    mutate: impl FnOnce(&mut LuxPilotConfig),
+) -> Result<LuxPilotConfig, String> {
+    let _guard = config_write_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut cfg = load_or_init_config_at(path);
+    mutate(&mut cfg);
+    let mtime = write_json_atomic(path, &cfg)?;
+    if let Ok(mut g) = cache.write() {
+        g.cfg = cfg.clone();
+        g.mtime = mtime;
+    }
+    Ok(cfg)
+}
+
+fn apply_thread_route_mode(
+    cfg: &mut LuxPilotConfig,
+    thread_id: &str,
+    thread_name: &str,
+    mode: RouteMode,
+) {
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return;
+    }
+    let tname = thread_name.trim();
+    let existing = cfg
+        .routes
+        .iter_mut()
+        .find(|r| !r.group_id.trim().is_empty() && r.group_id.trim() == tid)
+        .or_else(|| {
+            if tname.is_empty() {
+                None
+            } else {
+                cfg.routes.iter_mut().find(|r| {
+                    r.group_id.trim().is_empty()
+                        && !r.group_name.trim().is_empty()
+                        && r.group_name.trim().eq_ignore_ascii_case(tname)
+                })
+            }
+        });
+
+    if let Some(route) = existing {
+        route.group_id = tid.to_string();
+        if !tname.is_empty() {
+            route.group_name = tname.to_string();
+        }
+        route.mode = mode;
+        if mode == RouteMode::IngestRoom && route.source_tag.trim().is_empty() {
+            route.source_tag = "muse_export".to_string();
+        }
+    } else {
+        // Persist explicit `ignore` entries too so toggling Off overrides `default_1on1_mode`.
+        cfg.routes.push(GroupRoute {
+            group_id: tid.to_string(),
+            group_name: tname.to_string(),
+            owner_label: String::new(),
+            source_tag: if mode == RouteMode::IngestRoom {
+                "muse_export".to_string()
+            } else {
+                String::new()
+            },
+            mode,
+        });
+    }
+
+    if mode != RouteMode::Ignore {
+        cfg.enabled = true;
+    }
+}
+
 fn refresh_config_if_changed(path: &Path, cache: &Arc<RwLock<ConfigCache>>) {
     let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let needs_reload = {
@@ -504,6 +591,9 @@ fn refresh_config_if_changed(path: &Path, cache: &Arc<RwLock<ConfigCache>>) {
     if !needs_reload {
         return;
     }
+    let _guard = config_write_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let cfg = load_or_init_config_at(path);
     let refreshed_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     if let Ok(mut g) = cache.write() {
@@ -1136,6 +1226,168 @@ pub fn handle_ui_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &
     }
 }
 
+/// Returns the active conversation's effective LuxPilot permission mode, or `None` for Cloud/OA/no thread.
+pub fn active_thread_route_mode(store: &Entity<AppStore>, cx: &App) -> Option<RouteMode> {
+    let s = store.read(cx);
+    let th = s.active_thread()?;
+    if th.cloud || th.oa {
+        return None;
+    }
+    let cfg = current_config();
+    if !cfg.enabled {
+        return Some(RouteMode::Ignore);
+    }
+    Some(resolve_route(&cfg, &th.id, &th.name, th.group).mode)
+}
+
+/// Cycles the active conversation's permission (`Off -> Read -> Reply -> Off`) off the UI thread.
+pub fn cycle_active_thread_permission(store: Entity<AppStore>, cx: &mut App) {
+    let (tid, tname, is_group, sess_gen) = {
+        let s = store.read(cx);
+        let Some(th) = s.active_thread() else {
+            return;
+        };
+        if th.cloud || th.oa {
+            return;
+        }
+        (th.id.clone(), th.name.clone(), th.group, s.session_gen)
+    };
+
+    let cfg = current_config();
+    let current = if cfg.enabled {
+        resolve_route(&cfg, &tid, &tname, is_group).mode
+    } else {
+        RouteMode::Ignore
+    };
+    let next = current.next_permission();
+    let cfg_cache = shared_cfg().clone();
+    let path = config_path();
+    let tid_save = tid.clone();
+    let tname_save = tname.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+
+    drop(spawn_bg(async move {
+        let res = tokio::task::spawn_blocking(move || {
+            mutate_and_save_config_at(&path, &cfg_cache, |c| {
+                apply_thread_route_mode(c, &tid_save, &tname_save, next);
+            })
+            .map(|_| ())
+        })
+        .await;
+        let out = match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(e.to_string()),
+        };
+        let _ = tx.send(out);
+    }));
+
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        let Ok(res) = rx.await else {
+            return;
+        };
+        if let Err(err) = res {
+            tracing::warn!("[luxpilot] failed to update thread permission: {err}");
+            return;
+        }
+        let threads = store.update(cx, |s, cx| {
+            if s.session_gen != sess_gen {
+                return None;
+            }
+            if next != RouteMode::CustomerChat {
+                s.luxpilot_suggestions.remove(&tid);
+                s.luxpilot_feedback.remove(&tid);
+                if s.luxpilot_busy_tid.as_deref() == Some(tid.as_str()) {
+                    s.luxpilot_busy_tid = None;
+                }
+            }
+            cx.notify();
+            Some(s.threads.clone())
+        });
+        if let Some(threads) = threads {
+            sync_threads_catalog(&threads);
+        }
+    })
+    .detach();
+}
+
+/// Renders the compact 3-state permission toggle (`AI: Off` / `AI: Read` / `AI: Reply`) in `ComposerView`.
+pub fn render_permission_toggle(
+    store: Entity<AppStore>,
+    mode: RouteMode,
+    lang: Lang,
+    pal: Palette,
+) -> AnyElement {
+    let (icon_kind, label, tip, bg, border, fg) = match mode {
+        RouteMode::Ignore => (
+            IconKind::EyeOff,
+            t(lang, "AI: Tắt", "AI: Off"),
+            t(
+                lang,
+                "AI chưa được phép đọc hội thoại này. Bấm để chuyển sang chế độ Đọc (Muse/bridge).",
+                "AI cannot access this chat. Click to switch to Read mode (Muse/bridge).",
+            ),
+            pal.surface2,
+            pal.border,
+            pal.text2,
+        ),
+        RouteMode::IngestRoom => (
+            IconKind::Eye,
+            t(lang, "AI: Đọc", "AI: Read"),
+            t(
+                lang,
+                "Chỉ đọc cho Muse/bridge (không tự gợi ý trả lời). Bấm để bật Gợi ý trả lời.",
+                "Read-only for Muse/bridge (no auto-suggest). Click to enable Reply mode.",
+            ),
+            hexa(0x10b981, 0.14),
+            hexa(0x10b981, 0.35),
+            pal.green,
+        ),
+        RouteMode::CustomerChat => (
+            IconKind::Sparkles,
+            t(lang, "AI: Gợi ý", "AI: Reply"),
+            t(
+                lang,
+                "Cho phép AI đọc và gợi ý trả lời cho hội thoại này. Bấm để tắt quyền AI.",
+                "AI can read and suggest replies for this chat. Click to revoke AI access.",
+            ),
+            pal.accent_soft,
+            pal.accent_border,
+            pal.accent_fg,
+        ),
+    };
+
+    div()
+        .id("luxpilot-perm-toggle")
+        .h(px(26.0))
+        .px(px(8.0))
+        .ml(px(4.0))
+        .rounded(px(7.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .cursor_pointer()
+        .hover(move |s| s.border_color(pal.border_strong))
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            cycle_active_thread_permission(store.clone(), cx);
+        })
+        .child(icon(icon_kind, 13.0, fg))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .into_any_element()
+}
+
 /// Renders the compact `AI Gợi ý` pill inside `ComposerView::render_action_row`.
 pub fn render_ai_pill(
     store: Entity<AppStore>,
@@ -1685,21 +1937,14 @@ async fn dispatch_authenticated_route(
             let Ok(patch) = serde_json::from_slice::<UpdateRoutesPayload>(&req.body) else {
                 return (400, "Bad Request", json_bytes(&json!({ "ok": false, "error": "invalid routes JSON" })));
             };
-            let mut updated = current_config();
-            if let Some(m) = patch.default_1on1_mode {
-                updated.default_1on1_mode = m;
-            }
-            updated.routes = patch.routes;
-
             let cfg_cache = rt.cfg.clone();
-            let cfg_save = updated.clone();
             let saved = tokio::task::spawn_blocking(move || {
-                let mtime = write_json_atomic(&config_path(), &cfg_save)?;
-                if let Ok(mut g) = cfg_cache.write() {
-                    g.cfg = cfg_save.clone();
-                    g.mtime = mtime;
-                }
-                Ok::<LuxPilotConfig, String>(cfg_save)
+                mutate_and_save_config_at(&config_path(), &cfg_cache, move |cfg| {
+                    if let Some(m) = patch.default_1on1_mode {
+                        cfg.default_1on1_mode = m;
+                    }
+                    cfg.routes = patch.routes;
+                })
             })
             .await;
 
@@ -1978,5 +2223,66 @@ mod tests {
         assert_eq!(params.get("thread_id").map(String::as_str), Some("511 554"));
         assert_eq!(params.get("since_ts").map(String::as_str), Some("1700000000000"));
         assert_eq!(params.get("limit").map(String::as_str), Some("50"));
+    }
+
+    #[test]
+    fn permission_cycle_and_apply_route_mode() {
+        assert_eq!(RouteMode::Ignore.next_permission(), RouteMode::IngestRoom);
+        assert_eq!(RouteMode::IngestRoom.next_permission(), RouteMode::CustomerChat);
+        assert_eq!(RouteMode::CustomerChat.next_permission(), RouteMode::Ignore);
+
+        let mut cfg = LuxPilotConfig {
+            default_1on1_mode: DefaultOneOnOneMode::CustomerChat,
+            ..Default::default()
+        };
+        assert!(!cfg.enabled);
+
+        // New thread: Off -> Read sets enabled=true and default muse_export tag.
+        apply_thread_route_mode(&mut cfg, "t1", "Recruiter A", RouteMode::IngestRoom);
+        assert!(cfg.enabled);
+        assert_eq!(cfg.routes.len(), 1);
+        assert_eq!(cfg.routes[0].mode, RouteMode::IngestRoom);
+        assert_eq!(cfg.routes[0].source_tag, "muse_export");
+
+        // Custom owner/source_tag are preserved across cycles.
+        cfg.routes[0].owner_label = "Anh Minh".into();
+        cfg.routes[0].source_tag = "custom_tag".into();
+        apply_thread_route_mode(&mut cfg, "t1", "Recruiter A (Renamed)", RouteMode::CustomerChat);
+        assert_eq!(cfg.routes[0].mode, RouteMode::CustomerChat);
+        assert_eq!(cfg.routes[0].owner_label, "Anh Minh");
+        assert_eq!(cfg.routes[0].source_tag, "custom_tag");
+        assert_eq!(cfg.routes[0].group_name, "Recruiter A (Renamed)");
+
+        // Explicit Off persists and overrides `default_1on1_mode: CustomerChat`.
+        apply_thread_route_mode(&mut cfg, "t2", "Private Chat", RouteMode::Ignore);
+        assert_eq!(resolve_route(&cfg, "t2", "Private Chat", false).mode, RouteMode::Ignore);
+    }
+
+    #[test]
+    fn mutate_and_save_config_persists_atomically_and_updates_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "luxpilot-cfg-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let path = dir.join(CONFIG_FILENAME);
+        let cache = Arc::new(RwLock::new(ConfigCache::default()));
+
+        let saved = mutate_and_save_config_at(&path, &cache, |cfg| {
+            apply_thread_route_mode(cfg, "t_save", "Save Test", RouteMode::IngestRoom);
+        })
+        .unwrap();
+
+        assert!(saved.enabled);
+        let disk: LuxPilotConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(disk, saved);
+
+        let g = cache.read().unwrap();
+        assert_eq!(g.cfg, saved);
+        assert!(g.mtime.is_some());
+        drop(g);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

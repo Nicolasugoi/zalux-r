@@ -3108,6 +3108,14 @@ impl ComposerView {
                     }))
                     .child("Aa"),
             )
+            .when_some(crate::luxpilot::active_thread_route_mode(&self.store, cx), |el, mode| {
+                el.child(crate::luxpilot::render_permission_toggle(
+                    self.store.clone(),
+                    mode,
+                    lang,
+                    pal,
+                ))
+            })
             .when(crate::luxpilot::is_customer_chat_active(&self.store, cx), |el| {
                 let busy = {
                     let s = self.store.read(cx);
