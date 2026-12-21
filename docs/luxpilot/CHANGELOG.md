@@ -1,0 +1,24 @@
+# LuxPilot — Changelog
+
+Reverse-chronological log of LuxPilot customizations on branch `luxpilot`.
+
+## 2026-12-22
+### Docs
+- Added `docs/luxpilot/` 5-file project-docs set (`PROJECT.md`, `ROADMAP.md`, `DECISIONS.md`, `CHANGELOG.md`, `HANDOFF.md`) and committed `zalo-message-reading-and-scanning.md` to branch `luxpilot` for cross-platform Gemini handoff.
+- Documented ADR-007 (composer 3-state AI permission toggle) and ADR-008 (stateless Muse AI chat management).
+
+## 2026-12-21
+### Changed
+- Merged upstream Zalux `v1.4.0` (`b9cbe38`) into `luxpilot` (`8eb569f`).
+- Resolved the single content conflict in `src/app/store.rs`, keeping both `luxpilot_*` fields and `v1.4.0`'s `screenshot_*` / `ocr_*` fields.
+- Verified all 3 GitHub Actions CI jobs (`50723174018`) and Windows-only Release workflow (`50729755938`, artifact `17408822445`).
+- Deployed `D:\zalux-r-windows-x64\zalux-r.exe` (`v1.4.0 + LuxPilot`, SHA-256 `1F04214433FDB38DB18C210E9688275179AC48EEF26B773F4C77B10FF2113776`) while keeping `zalux-r.orig.exe` intact (`74CDEAEF...`).
+
+## 2026-12-20 (`cdbd961`, `5a263e5`, `fb65782`)
+### Added
+- `src/luxpilot.rs` core bridge with `tap_events()`, hot-reloaded `luxpilot.json`, `luxpilot.threads.json`, `AI Suggest` pill + suggestion bar, feedback call, and bearer-auth loopback server on `127.0.0.1:8766`.
+- `luxpilot_bearer_v1` keyring helper in `crates/zalo-app/src/vault.rs`.
+- `reply_language` (`"vi"` | `"en"` | `"auto"`, default `"vi"`) config field (`cdbd961`).
+- `can_self_replace() -> false` updater guard in `src/system/updater.rs` and `luxpilot` CI branch trigger in `.github/workflows/ci.yml`.
+### Fixed
+- Split `spawn_blocking` match arms (`E0308`) and replaced deprecated `ring::constant_time::verify_slices_are_equal` with inline `ct_eq` (`5a263e5`).

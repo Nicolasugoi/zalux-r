@@ -1,0 +1,32 @@
+# LuxPilot — Roadmap
+
+Status tags: `[x]` done · `[~]` in progress / partially ready · `[ ]` planned · `[!]` blocked
+
+## Phase 1 · Core Local Bridge & Reply Assist (`v1.3.1` → `v1.4.0`)
+- [x] Non-blocking event tap (`src/api.rs`) and `src/luxpilot.rs` module (zero new crates)
+- [x] Hot-reloaded `luxpilot.json`, read-only `luxpilot.threads.json`, and bearer-auth `:8766` server (`health`, `threads`, `routes`, `messages`, rate-limited `send`)
+- [x] `AI Suggest` pill + Insert / Send / Copy / Dismiss suggestion bar + privacy lock + feedback endpoint
+- [x] Configurable `reply_language` (`"vi"` | `"en"` | `"auto"`, default `"vi"`)
+- [x] Notify-only updater guard (`can_self_replace() -> false`)
+- [x] Merge upstream Zalux `v1.4.0` (`b9cbe38`) into `luxpilot` (`8eb569f`), pass Linux/macOS/Windows CI, deploy `v1.4.0 + LuxPilot` Windows binary
+
+## Phase 2 · Per-Conversation AI Permission Toggle (Next Up)
+- [ ] Add a compact composer toggle button next to `render_ai_pill` in `src/ui/composer.rs` visible on **all** conversations (no manual `luxpilot.json` editing)
+- [ ] Cycle 3 states persisted atomically to `luxpilot.json`:
+  - `Off` (`mode: "ignore"`) — private, default for unmapped chats
+  - `Read` (`mode: "ingest_room"`, `source_tag: "muse_export"`) — readable by Muse/bridge, no `Real_estate` auto-suggest
+  - `Reply` (`mode: "customer_chat"`) — readable + shows `AI Suggest` pill
+- [ ] Verify CI (Linux/macOS/Windows) and rebuild Windows artifact via GitHub Actions `release.yml` (`workflow_dispatch`, `build_windows=true`)
+
+## Phase 3 · Muse AI Export & Read/Scan Workflow
+- [x] Define export contract in `zalo-message-reading-and-scanning.md` (daily `YYYY-MM-DD.jsonl`, Asia/Saigon, atomic `manifest.json`, persistent cursor, attachments)
+- [~] Validate sample export via standalone script polling `GET http://127.0.0.1:8766/api/bridge/messages` (no Zalux rebuild needed for trial)
+- [ ] `[TBD - confirm: native in-Rust exporter inside src/luxpilot.rs vs standalone polling script?]`
+- [ ] Install/configure Google Drive for Desktop on Windows (or Tailscale alternative) for recurring folder sync
+- [ ] Verify whether `src/api.rs` emits separate edit/recall events for `edited: true` / `deleted: true` lines
+
+## Phase 4 · Optional Enhancements & Companion Backend Follow-ups
+- [ ] Optional 1-line prompt box next to `AI Suggest` ("Photoshop Generative Fill" style: empty = default reply, typed = steered reply)
+- [ ] `Real_estate` backend: implement `POST /api/integrations/zalo/message` (`ZaloMessageEnvelope`, dedup on `(group_id, message_id)`)
+- [ ] LuxPilot Map Image Delivery: call `POST http://127.0.0.1:8765/api/properties/:uuid/route-image` and send privacy-safe route PNG on explicit broker click
+- [ ] Live end-to-end check of `AI Suggest` against rebuilt `Real_estate` (`127.0.0.1:8765`) + `v1.4.0` screenshot/OCR UI
