@@ -535,15 +535,15 @@ fn apply_thread_route_mode(
         return;
     }
     let tname = thread_name.trim();
-    let existing = cfg
+    let existing_idx = cfg
         .routes
-        .iter_mut()
-        .find(|r| !r.group_id.trim().is_empty() && r.group_id.trim() == tid)
+        .iter()
+        .position(|r| !r.group_id.trim().is_empty() && r.group_id.trim() == tid)
         .or_else(|| {
             if tname.is_empty() {
                 None
             } else {
-                cfg.routes.iter_mut().find(|r| {
+                cfg.routes.iter().position(|r| {
                     r.group_id.trim().is_empty()
                         && !r.group_name.trim().is_empty()
                         && r.group_name.trim().eq_ignore_ascii_case(tname)
@@ -551,7 +551,7 @@ fn apply_thread_route_mode(
             }
         });
 
-    if let Some(route) = existing {
+    if let Some(route) = existing_idx.map(|i| &mut cfg.routes[i]) {
         route.group_id = tid.to_string();
         if !tname.is_empty() {
             route.group_name = tname.to_string();
