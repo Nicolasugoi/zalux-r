@@ -16,13 +16,15 @@ Status tags: `[x]` done · `[~]` in progress / partially ready · `[ ]` planned 
   - `Off` (`mode: "ignore"`) — private, explicit override for `default_1on1_mode`
   - `Read` (`mode: "ingest_room"`, `source_tag: "muse_export"`) — readable by Muse/bridge, no `Real_estate` auto-suggest
   - `Reply` (`mode: "customer_chat"`) — readable + shows `AI Suggest` pill
-- [~] Verify CI (`50892972656`: Linux & Windows passed, macOS auto-cancelled in queue) and rebuild Windows artifact via GitHub Actions `release.yml` (`workflow_dispatch`, `build_windows=true`)
+- [x] Verify CI (`50892972656`: Linux & Windows passed, macOS auto-cancelled in queue) and deploy Windows artifact (`50896437432`, `zalux-r.exe` SHA-256 `2B141B71...`)
+- [ ] Show AI permission toggle on read-only/admin-only groups (locked banner with no composer row)
+- [ ] Add `auto_read_labels: Vec<String>` in `LuxPilotConfig` to auto-assign `AI: Read` by conversation label/tag
 
 ## Phase 3 · Muse AI Export & Read/Scan Workflow
 - [x] Define export contract in `zalo-message-reading-and-scanning.md` (daily `YYYY-MM-DD.jsonl`, Asia/Saigon, atomic `manifest.json`, persistent cursor, attachments)
-- [~] Validate sample export via standalone script polling `GET http://127.0.0.1:8766/api/bridge/messages` (no Zalux rebuild needed for trial)
-- [ ] `[TBD - confirm: native in-Rust exporter inside src/luxpilot.rs vs standalone polling script?]`
-- [ ] Install/configure Google Drive for Desktop on Windows (or Tailscale alternative) for recurring folder sync
+- [x] Build standalone `export_muse.py` polling `GET http://127.0.0.1:8766/api/bridge/messages` (exits immediately when Zalux closed; exported 109 test messages)
+- [~] Validate sample export with Muse `validate_zalo_export.py` (1-min grouping + preview + Zalo bot fallback)
+- [ ] Configure one-shot Windows Task Scheduler + `rclone copy` (attachments → JSONL → `manifest.json` last, `drive.file` scope) after validation passes
 - [ ] Verify whether `src/api.rs` emits separate edit/recall events for `edited: true` / `deleted: true` lines
 
 ## Phase 4 · Optional Enhancements & Companion Backend Follow-ups

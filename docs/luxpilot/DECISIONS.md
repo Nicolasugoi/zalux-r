@@ -33,3 +33,8 @@ Append-only record of accepted decisions, rationale, and rejected options.
 ## ADR-008 · Stateless Worker Pattern for Muse AI (Accepted)
 - **Why:** Keep customer/recruiter context in daily JSONL files (plus optional short `notes/<thread_id>.md`) and use **1–3 pinned Muse chats max** instead of 1 chat per customer, avoiding unbounded chat clutter.
 - **Rejected options:** Creating one Muse side chat per customer.
+
+## ADR-009 · Real-Estate Ingestion Focus, 1-Min Grouping & Zalo Bot Override (Accepted)
+- **Why:** Live customer reply consulting via Muse is paused because inventory lives offline in `Real_estate`. Focus on exporting `AI: Read` threads (including read-only groups and `auto_read_labels`), grouping consecutive `(thread_id, sender_id)` messages within **1 minute** (+ `reply_to`), generating a visual preview for review, and using a dedicated Zalo bot/chat as the canonical override for ambiguous rooms (preserving original `owner_label`/`source_tag`, asking when ≥2 match, allowing brand-new rooms).
+- **Transport:** One-shot Windows Task Scheduler + `rclone copy` (never `sync`, narrow `drive.file` scope, upload order: attachments → day JSONL → `manifest.json` last), skipping Drive for Desktop and Tailscale.
+- **Rejected options:** Manual message reordering UI inside Zalux; forwarding every listing manually; auto-overwriting on fuzzy text match alone; Google Drive for Desktop background app.

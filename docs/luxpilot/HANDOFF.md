@@ -1,9 +1,9 @@
 # LuxPilot — Session Handoff
 
-- **Last updated:** `2026-12-22`
+- **Last updated:** `2026-12-23`
 - **Source platform:** Antigravity
-- **Baseline / Branch:** `Nicolasugoi/zalux-r` branch `luxpilot` (merged with upstream Zalux `v1.4.0` `b9cbe38` at `8eb569f`, permission toggle at `6cf34db`)
-- **Status:** 3-state per-conversation AI permission toggle (`Off` / `Read` / `Reply`) is implemented and pushed (`6cf34db`); Linux & Windows CI passed (`50892972656`, macOS auto-cancelled while queued); Windows Release build dispatched for deployment to `D:\zalux-r-windows-x64\zalux-r.exe`.
+- **Baseline / Branch:** `Nicolasugoi/zalux-r` branch `luxpilot` (deployed commit `a1a0afc`, `v1.4.0 + LuxPilot` + 3-state AI permission toggle)
+- **Status:** 3-state permission toggle is built, deployed to `D:\zalux-r-windows-x64\zalux-r.exe`, and `export_muse.py` exported 109 messages from 3 test threads. Live Muse customer reply consulting is **paused**; current priority is: (1) show the AI toggle on read-only/admin-only chats, and (2) add `auto_read_labels` auto-assignment to `AI: Read` for Muse real-estate listing ingestion.
 
 ## Completed
 - Implemented `src/luxpilot.rs` and minimal hooks across `Cargo.toml`, `crates/zalo-app/src/vault.rs`, `src/api.rs`, `src/app/store.rs`, `src/app/events.rs`, `src/app/chat_actions.rs`, `src/ui/composer.rs`, `src/system/updater.rs`, `src/main.rs`, and `.github/workflows/ci.yml`.
@@ -19,29 +19,16 @@
 - Verified CI run `50892972656` on `6cf34db`: Linux (`check, test, clippy`) **success**, Windows (`build, test, clippy`) **success**; macOS was **cancelled** while queued (15 min queue timeout, zero code errors).
 - Reviewed `zalo-message-reading-and-scanning.md`: all required JSONL fields (`message_id`, `thread_id`, `thread_name`, `thread_type`, `sender_id`, `sender_name`, `is_self`, `sent_at` via existing `time` crate, `text`, `reply_to` via `quote.msg_id`) are already available with zero new crates.
 
+- Deployed `D:\zalux-r-windows-x64\zalux-r.exe` (`132,443,648` bytes, SHA-256 `2B141B71FC90126FCBAA3DEE22A9D08108A7D45D85E2A112A8BE90F1BD043CF7`, Release run `50896437432`, artifact `17482055165`). Original backup `zalux-r.orig.exe` intact (`74CDEAEF...`).
+- Created standalone stdlib exporter `D:\zalux-r-windows-x64\export_muse.py` (reads `luxpilot_bearer_v1.me.zalo.lite.unofficial` from Windows Credential Manager, exits immediately when Zalux is closed, outputs `D:\zalux-r-windows-x64\zalo-export\YYYY-MM-DD.jsonl` + atomic `manifest.json` + `attachments/`). Verified live run: exported 109 messages from 3 allowed threads.
+
 ## Exact Stop Point
-- **Codebase state:** 3-state permission toggle is merged on `luxpilot` (`6cf34db`) and passed Linux + Windows CI. Windows Release artifact (`release.yml`, `build_windows=true`) is being built for deployment.
-- **Companion Muse workflow:** Manage Muse AI with **1–3 pinned chats max** reading daily JSONL files (stateless worker pattern), never 1 chat per customer.
-- **Local environment note:** Google Drive for Desktop is **not** installed yet on this Windows PC (`C:\Program Files\Google\Drive File Stream` missing; only `C:` and `D:` mounted). `Real_estate` (`127.0.0.1:8765`) was stopped at last check.
-
-## Blockers, Risks & Open Questions
-- `[TBD - confirm: for Muse export, start with a standalone Python polling script against GET /api/bridge/messages or build a native exporter directly into src/luxpilot.rs?]`
-- `[TBD - confirm: does src/api.rs emit separate edit/recall events with the original message_id for edited: true / deleted: true JSONL lines?]`
-- **Build time:** Upstream `v1.4.0` added `tract-onnx`, so GitHub Actions Windows CI/Release takes ~11–30 min per run.
-- **macOS CI queue:** macOS job in `50892972656` timed out while queued (`15 min`). Re-run macOS later if verifying macOS binaries.
-- **Privacy risk:** Exporting daily JSONL to Google Drive puts plaintext personal messages in Drive — keep export strictly opt-in for user-allowed threads only.
-- **Branch rule:** Push to branch `luxpilot` only. Do **not** open/merge a PR to `main`.
-- **Release dispatch rule:** Always run `.github/workflows/release.yml` on ref `luxpilot` with `build_windows=true`, `build_linux_deb_appimage=false`, and empty `draft_release_tag`.
-
-## User Instructions (Verbatim)
-- Anti-abuse & architecture: `"passive reading only for room-listing groups; no bulk spam or automated mass messaging; 1-click broker-approved suggest/send for customer chats"`
-- No manual JSON editing / permission toggle idea: `"i don't wanna change of whom I can fetch the message to muse manually in .json file. I want a button next to luxpilot that allow the AI to see the message - you have to give permission to AI so luxpilot could work anyway. is that a good idea?"`
-- Prompt-box vision & Muse chat management: `"My idea was to use Muse AI as my assisstant, instead of the current model set up in realestateapp. It will read the allowed conversations' context, then suggest the reply (with prompt or without prompt - like in photoshop, there is a box to type the prompt, if you don't type, it will still proceed). but how should i manage the chat in muse ai. I don't want unlimited side chat in muse, but in real life, there will be lot of customer and a lot of chat"`
-- Muse Drive export: `"I want to connect the current zalux app to muse ai by exporting the chat log to google drive for it to read. read the document zalo-message-reading-and-scanning.md and tell me the possibility of this plan"`
-- Branch/PR rule: `"bạn cứ tiếp tục làm. tôi muốn hỏi: tôi có cần compare & pull request không? hay thực hiện thao tác nào không"` (confirmed: NO PR to `main`).
-- Handover target: `"well, i also wanna push my customization to github so that i can continue working on gemini. use handoff and project-docs skills so that gemini can understand, then push on github or drive and tell me the prompt to command gemini to do the task"`
+- **UI gap discovered:** On read-only/admin-only groups showing `"Only group owners and admins can send messages in this group"`, Zalux hides `ComposerView::render_action_row`, so `luxpilot::render_permission_toggle` is not visible and users cannot turn on `AI: Read`.
+- **Missing feature:** Tag/label-based auto-assignment (`auto_read_labels: Vec<String>` in `LuxPilotConfig`) so labeled conversations automatically resolve to `AI: Read` (`RouteMode::IngestRoom`) unless overridden by an explicit route.
+- **Muse workflow updated (ADR-009):** Live customer reply consulting via Muse is **paused**. Focus is now listing ingestion: 1-minute `(thread_id, sender_id)` grouping + `reply_to` → visual review preview → dedicated Zalo bot/chat as canonical override for ambiguous items (keeping original `owner_label`/`source_tag`, asking when ≥2 match, allowing brand-new rooms).
+- **Transport agreed with Muse:** One-shot Windows Task Scheduler + `rclone copy` (never `sync`, narrow `drive.file` scope, upload order: attachments → day JSONL → `manifest.json` last), **after** sample validation passes.
 
 ## Next Steps (Executable)
-1. Download the `zalux-windows-x64` artifact from the dispatched `.github/workflows/release.yml` run for `luxpilot` (`6cf34db`), stop `zalux-r.exe` (including System Tray), and replace `D:\zalux-r-windows-x64\zalux-r.exe` while keeping `zalux-r.orig.exe`, `bin\ffmpeg.exe`, and `bin\ffprobe.exe` intact.
-2. Live-verify the new `AI: Off` / `AI: Read` / `AI: Reply` toggle in `ComposerView` on both an unmapped thread and a mapped thread (confirming `luxpilot.json` updates atomically and `AI Suggest` appears only in `Reply` mode).
-3. Follow `zalo-message-reading-and-scanning.md` to implement the Muse JSONL export (start with a minimal script polling `GET http://127.0.0.1:8766/api/bridge/messages` using `luxpilot_bearer_v1`, or native Rust exporter in `src/luxpilot.rs` once confirmed).
+1. In `src/ui/composer.rs` (or chat header), also render `luxpilot::render_permission_toggle` on the read-only locked banner (`"Only group owners and admins can send messages in this group"`) for active non-Cloud/non-OA threads.
+2. In `src/luxpilot.rs`, add `auto_read_labels: Vec<String>` (`#[serde(default)]`) to `LuxPilotConfig`, inspect how Zalux stores labels/tags on `Thread`/`AppStore`, update `resolve_route()` priority (explicit route → `auto_read_labels` match to `IngestRoom` → fallback), expose optional `auto_read_labels` in `GET/PUT /api/bridge/routes`, and reflect it in `active_thread_route_mode()`.
+3. Ensure `export_muse.py` / `:8766` discovers both explicit and label-matched `AI: Read` threads. Add unit tests, push to `origin luxpilot` only, verify CI passes, and update `docs/luxpilot/`.
