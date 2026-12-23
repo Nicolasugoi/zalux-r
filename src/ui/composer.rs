@@ -3233,7 +3233,15 @@ impl Render for ComposerView {
                                     "Chỉ trưởng/phó nhóm được gửi tin nhắn vào nhóm này",
                                     "Only group owners and admins can send messages in this group",
                                 )),
-                        ),
+                        )
+                        .when_some(crate::luxpilot::active_thread_route_mode(&self.store, cx), |el, mode| {
+                            el.child(crate::luxpilot::render_permission_toggle(
+                                self.store.clone(),
+                                mode,
+                                lang,
+                                pal,
+                            ))
+                        }),
                 )
                 .into_any_element();
         }

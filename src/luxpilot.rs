@@ -154,6 +154,8 @@ pub struct LuxPilotConfig {
     pub ingest_include_self: bool,
     pub ingest_max_age_secs: u64,
     pub suggest_max_age_secs: u64,
+    #[serde(default)]
+    pub auto_read_labels: Vec<String>,
     pub routes: Vec<GroupRoute>,
 }
 
@@ -168,6 +170,7 @@ impl Default for LuxPilotConfig {
             ingest_include_self: false,
             ingest_max_age_secs: 86_400,
             suggest_max_age_secs: 300,
+            auto_read_labels: Vec::new(),
             routes: Vec::new(),
         }
     }
@@ -240,6 +243,8 @@ pub struct ThreadCatalogItem {
     pub owner_label: String,
     pub source_tag: String,
     pub last_ts: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -425,11 +430,54 @@ fn is_loopback_origin(origin: &str) -> bool {
             .unwrap_or(false)
 }
 
+fn label_names_for_thread(
+    labels: &[api::ConvLabel],
+    thread_id: &str,
+    thread_label_ids: &[i64],
+) -> Vec<String> {
+    let tid = thread_id.trim();
+    let tid_clean = tid
+        .strip_prefix('g')
+        .or_else(|| tid.strip_prefix('u'))
+        .unwrap_or(tid);
+    let mut out = Vec::new();
+    for lb in labels {
+        let name = lb.text.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let id_hit = thread_label_ids.contains(&lb.id);
+        let conv_hit = !tid.is_empty()
+            && lb.conversations.iter().any(|c| {
+                let ct = c.trim();
+                let cc = ct
+                    .strip_prefix('g')
+                    .or_else(|| ct.strip_prefix('u'))
+                    .unwrap_or(ct);
+                ct == tid || cc == tid_clean
+            });
+        if id_hit || conv_hit {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
 fn resolve_route(
     cfg: &LuxPilotConfig,
     thread_id: &str,
     thread_name: &str,
     is_group: bool,
+) -> ResolvedRoute {
+    resolve_route_with_labels(cfg, thread_id, thread_name, is_group, &[])
+}
+
+fn resolve_route_with_labels(
+    cfg: &LuxPilotConfig,
+    thread_id: &str,
+    thread_name: &str,
+    is_group: bool,
+    thread_labels: &[String],
 ) -> ResolvedRoute {
     let tid = thread_id.trim();
     let tname_trim = thread_name.trim();
@@ -461,6 +509,27 @@ fn resolve_route(
             source_tag: route.source_tag.clone(),
             group_name: gname,
         };
+    }
+
+    if !cfg.auto_read_labels.is_empty() && !thread_labels.is_empty() {
+        for lbl in thread_labels {
+            let lbl_norm = lbl.trim().to_lowercase();
+            if lbl_norm.is_empty() {
+                continue;
+            }
+            if cfg
+                .auto_read_labels
+                .iter()
+                .any(|al| al.trim().to_lowercase() == lbl_norm)
+            {
+                return ResolvedRoute {
+                    mode: RouteMode::IngestRoom,
+                    owner_label: String::new(),
+                    source_tag: lbl.trim().to_string(),
+                    group_name: tname_trim.to_string(),
+                };
+            }
+        }
     }
 
     let fallback_mode = if !is_group {
@@ -809,7 +878,9 @@ fn handle_live_message(
         .await
         .unwrap_or((payload_is_group.unwrap_or(false), String::new()));
 
-        let route = resolve_route(&cfg_bg, &tid, &thread_name, is_group);
+        let label_state = api::cached_labels();
+        let thread_labels = label_names_for_thread(&label_state.labels, &tid, &[]);
+        let route = resolve_route_with_labels(&cfg_bg, &tid, &thread_name, is_group, &thread_labels);
         match route.mode {
             RouteMode::Ignore => {}
             RouteMode::IngestRoom => {
@@ -1034,11 +1105,13 @@ async fn fetch_and_emit_suggestion(
 pub fn sync_threads_catalog(threads: &[Thread]) {
     let cfg = current_config();
     let path = threads_catalog_path();
+    let label_state = api::cached_labels();
     let items: Vec<ThreadCatalogItem> = threads
         .iter()
         .filter(|th| !th.id.trim().is_empty() && !th.cloud)
         .map(|th| {
-            let route = resolve_route(&cfg, &th.id, &th.name, th.group);
+            let labels = label_names_for_thread(&label_state.labels, &th.id, &th.label_ids);
+            let route = resolve_route_with_labels(&cfg, &th.id, &th.name, th.group, &labels);
             ThreadCatalogItem {
                 group_id: th.id.clone(),
                 group_name: th.name.clone(),
@@ -1047,6 +1120,7 @@ pub fn sync_threads_catalog(threads: &[Thread]) {
                 owner_label: route.owner_label,
                 source_tag: route.source_tag,
                 last_ts: th.last_ts,
+                labels,
             }
         })
         .collect();
@@ -1100,7 +1174,9 @@ pub fn is_customer_chat_active(store: &Entity<AppStore>, cx: &App) -> bool {
     if th.cloud || th.oa {
         return false;
     }
-    resolve_route(&cfg, &th.id, &th.name, th.group).mode == RouteMode::CustomerChat
+    let labels = label_names_for_thread(&s.conv_labels, &th.id, &th.label_ids);
+    resolve_route_with_labels(&cfg, &th.id, &th.name, th.group, &labels).mode
+        == RouteMode::CustomerChat
 }
 
 /// Triggers an on-demand `POST /api/inquiries/suggest` for the active `customer_chat` thread.
@@ -1237,12 +1313,13 @@ pub fn active_thread_route_mode(store: &Entity<AppStore>, cx: &App) -> Option<Ro
     if !cfg.enabled {
         return Some(RouteMode::Ignore);
     }
-    Some(resolve_route(&cfg, &th.id, &th.name, th.group).mode)
+    let labels = label_names_for_thread(&s.conv_labels, &th.id, &th.label_ids);
+    Some(resolve_route_with_labels(&cfg, &th.id, &th.name, th.group, &labels).mode)
 }
 
 /// Cycles the active conversation's permission (`Off -> Read -> Reply -> Off`) off the UI thread.
 pub fn cycle_active_thread_permission(store: Entity<AppStore>, cx: &mut App) {
-    let (tid, tname, is_group, sess_gen) = {
+    let (tid, tname, is_group, thread_labels, sess_gen) = {
         let s = store.read(cx);
         let Some(th) = s.active_thread() else {
             return;
@@ -1250,12 +1327,13 @@ pub fn cycle_active_thread_permission(store: Entity<AppStore>, cx: &mut App) {
         if th.cloud || th.oa {
             return;
         }
-        (th.id.clone(), th.name.clone(), th.group, s.session_gen)
+        let labels = label_names_for_thread(&s.conv_labels, &th.id, &th.label_ids);
+        (th.id.clone(), th.name.clone(), th.group, labels, s.session_gen)
     };
 
     let cfg = current_config();
     let current = if cfg.enabled {
-        resolve_route(&cfg, &tid, &tname, is_group).mode
+        resolve_route_with_labels(&cfg, &tid, &tname, is_group, &thread_labels).mode
     } else {
         RouteMode::Ignore
     };
@@ -1890,7 +1968,8 @@ async fn handle_http_conn(mut stream: TcpStream, rt: RuntimeState, token: String
 #[derive(Deserialize)]
 struct UpdateRoutesPayload {
     default_1on1_mode: Option<DefaultOneOnOneMode>,
-    routes: Vec<GroupRoute>,
+    auto_read_labels: Option<Vec<String>>,
+    routes: Option<Vec<GroupRoute>>,
 }
 
 #[derive(Deserialize)]
@@ -1908,6 +1987,7 @@ async fn dispatch_authenticated_route(
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/bridge/threads") => {
             let cfg = current_config();
+            let label_state = api::cached_labels();
             let threads = tokio::task::spawn_blocking(api::threads_local_instant)
                 .await
                 .unwrap_or_default();
@@ -1915,7 +1995,8 @@ async fn dispatch_authenticated_route(
                 .into_iter()
                 .filter(|th| !th.id.trim().is_empty() && !th.cloud)
                 .map(|th| {
-                    let route = resolve_route(&cfg, &th.id, &th.name, th.group);
+                    let labels = label_names_for_thread(&label_state.labels, &th.id, &th.label_ids);
+                    let route = resolve_route_with_labels(&cfg, &th.id, &th.name, th.group, &labels);
                     ThreadCatalogItem {
                         group_id: th.id,
                         group_name: th.name,
@@ -1924,6 +2005,7 @@ async fn dispatch_authenticated_route(
                         owner_label: route.owner_label,
                         source_tag: route.source_tag,
                         last_ts: th.last_ts,
+                        labels,
                     }
                 })
                 .collect();
@@ -1943,7 +2025,12 @@ async fn dispatch_authenticated_route(
                     if let Some(m) = patch.default_1on1_mode {
                         cfg.default_1on1_mode = m;
                     }
-                    cfg.routes = patch.routes;
+                    if let Some(al) = patch.auto_read_labels {
+                        cfg.auto_read_labels = al;
+                    }
+                    if let Some(routes) = patch.routes {
+                        cfg.routes = routes;
+                    }
                 })
             })
             .await;
@@ -1980,7 +2067,9 @@ async fn dispatch_authenticated_route(
             let res = tokio::task::spawn_blocking(move || {
                 let is_group = api::luxpilot_is_group(&tid_q);
                 let tname = api::thread_name_from_db(&tid_q).unwrap_or_default();
-                let route = resolve_route(&cfg, &tid_q, &tname, is_group);
+                let label_state = api::cached_labels();
+                let thread_labels = label_names_for_thread(&label_state.labels, &tid_q, &[]);
+                let route = resolve_route_with_labels(&cfg, &tid_q, &tname, is_group, &thread_labels);
                 if route.mode == RouteMode::Ignore {
                     return Err((403u16, "Forbidden", "thread is routed as ignore".to_string()));
                 }
@@ -2030,7 +2119,10 @@ async fn dispatch_authenticated_route(
             let allowed = tokio::task::spawn_blocking(move || {
                 let is_group = api::luxpilot_is_group(&tid_chk);
                 let tname = api::thread_name_from_db(&tid_chk).unwrap_or_default();
-                resolve_route(&cfg, &tid_chk, &tname, is_group).mode == RouteMode::CustomerChat
+                let label_state = api::cached_labels();
+                let thread_labels = label_names_for_thread(&label_state.labels, &tid_chk, &[]);
+                resolve_route_with_labels(&cfg, &tid_chk, &tname, is_group, &thread_labels).mode
+                    == RouteMode::CustomerChat
             })
             .await
             .unwrap_or(false);
@@ -2284,5 +2376,109 @@ mod tests {
         drop(g);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn label_names_for_thread_matches_ids_and_prefixed_conversations() {
+        let labels = vec![
+            api::ConvLabel {
+                id: 1,
+                text: "Nguồn phòng".into(),
+                color: String::new(),
+                conversations: vec!["g511554024108118419".into()],
+            },
+            api::ConvLabel {
+                id: 2,
+                text: "Khách VIP".into(),
+                color: String::new(),
+                conversations: vec!["u100099".into()],
+            },
+            api::ConvLabel {
+                id: 3,
+                text: "Khác".into(),
+                color: String::new(),
+                conversations: vec!["999".into()],
+            },
+        ];
+
+        assert_eq!(
+            label_names_for_thread(&labels, "511554024108118419", &[]),
+            vec!["Nguồn phòng"]
+        );
+        assert_eq!(
+            label_names_for_thread(&labels, "100099", &[]),
+            vec!["Khách VIP"]
+        );
+        assert_eq!(
+            label_names_for_thread(&labels, "42", &[3]),
+            vec!["Khác"]
+        );
+        assert!(label_names_for_thread(&labels, "777", &[]).is_empty());
+    }
+
+    #[test]
+    fn auto_read_labels_respects_unicode_case_and_explicit_route_overrides() {
+        let cfg = LuxPilotConfig {
+            auto_read_labels: vec!["Nguồn phòng".into()],
+            routes: vec![
+                GroupRoute {
+                    group_id: "g_off".into(),
+                    group_name: "Muted Group".into(),
+                    owner_label: String::new(),
+                    source_tag: String::new(),
+                    mode: RouteMode::Ignore,
+                },
+                GroupRoute {
+                    group_id: "g_reply".into(),
+                    group_name: "Reply Group".into(),
+                    owner_label: "Broker".into(),
+                    source_tag: "manual_reply".into(),
+                    mode: RouteMode::CustomerChat,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Vietnamese case-insensitive label match auto-routes to IngestRoom with matched label as source_tag.
+        let auto = resolve_route_with_labels(
+            &cfg,
+            "g_auto",
+            "CCMN Cầu Giấy",
+            true,
+            &["nguồn PHÒNG".into()],
+        );
+        assert_eq!(auto.mode, RouteMode::IngestRoom);
+        assert_eq!(auto.source_tag, "nguồn PHÒNG");
+
+        // Explicit AI: Off overrides auto_read_labels.
+        let off = resolve_route_with_labels(
+            &cfg,
+            "g_off",
+            "Muted Group",
+            true,
+            &["Nguồn phòng".into()],
+        );
+        assert_eq!(off.mode, RouteMode::Ignore);
+
+        // Explicit AI: Reply overrides auto_read_labels.
+        let reply = resolve_route_with_labels(
+            &cfg,
+            "g_reply",
+            "Reply Group",
+            true,
+            &["Nguồn phòng".into()],
+        );
+        assert_eq!(reply.mode, RouteMode::CustomerChat);
+        assert_eq!(reply.source_tag, "manual_reply");
+
+        // Unmatched label falls back to Ignore.
+        let none = resolve_route_with_labels(
+            &cfg,
+            "g_other",
+            "Random Group",
+            true,
+            &["Bạn bè".into()],
+        );
+        assert_eq!(none.mode, RouteMode::Ignore);
     }
 }
