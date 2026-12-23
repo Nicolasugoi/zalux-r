@@ -17,8 +17,8 @@ Status tags: `[x]` done · `[~]` in progress / partially ready · `[ ]` planned 
   - `Read` (`mode: "ingest_room"`, `source_tag: "muse_export"`) — readable by Muse/bridge, no `Real_estate` auto-suggest
   - `Reply` (`mode: "customer_chat"`) — readable + shows `AI Suggest` pill
 - [x] Verify CI (`50892972656`: Linux & Windows passed, macOS auto-cancelled in queue) and deploy Windows artifact (`50896437432`, `zalux-r.exe` SHA-256 `2B141B71...`)
-- [ ] Show AI permission toggle on read-only/admin-only groups (locked banner with no composer row)
-- [ ] Add `auto_read_labels: Vec<String>` in `LuxPilotConfig` to auto-assign `AI: Read` by conversation label/tag
+- [x] Show AI permission toggle on read-only/admin-only groups (locked banner with no composer row) (`8ae6040`)
+- [x] Add `auto_read_labels: Vec<String>` in `LuxPilotConfig` to auto-assign `AI: Read` by conversation label/tag (`8ae6040`)
 
 ## Phase 3 · Muse AI Export & Read/Scan Workflow
 - [x] Define export contract in `zalo-message-reading-and-scanning.md` (daily `YYYY-MM-DD.jsonl`, Asia/Saigon, atomic `manifest.json`, persistent cursor, attachments)

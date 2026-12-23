@@ -2,8 +2,8 @@
 
 - **Last updated:** `2026-12-23`
 - **Source platform:** Antigravity
-- **Baseline / Branch:** `Nicolasugoi/zalux-r` branch `luxpilot` (deployed commit `a1a0afc`, `v1.4.0 + LuxPilot` + 3-state AI permission toggle)
-- **Status:** 3-state permission toggle is built, deployed to `D:\zalux-r-windows-x64\zalux-r.exe`, and `export_muse.py` exported 109 messages from 3 test threads. Live Muse customer reply consulting is **paused**; current priority is: (1) show the AI toggle on read-only/admin-only chats, and (2) add `auto_read_labels` auto-assignment to `AI: Read` for Muse real-estate listing ingestion.
+- **Baseline / Branch:** `Nicolasugoi/zalux-r` branch `luxpilot` (commit `8ae6040`, CI run `51255319297`: Linux & Windows **success**, macOS auto-cancelled while queued)
+- **Status:** Read-only group AI toggle and `auto_read_labels` routing are implemented and pushed (`8ae6040`); Linux & Windows CI passed (`51255319297`). Next: download Windows release artifact when `release.yml` completes and deploy to `D:\zalux-r-windows-x64\zalux-r.exe`.
 
 ## Completed
 - Implemented `src/luxpilot.rs` and minimal hooks across `Cargo.toml`, `crates/zalo-app/src/vault.rs`, `src/api.rs`, `src/app/store.rs`, `src/app/events.rs`, `src/app/chat_actions.rs`, `src/ui/composer.rs`, `src/system/updater.rs`, `src/main.rs`, and `.github/workflows/ci.yml`.

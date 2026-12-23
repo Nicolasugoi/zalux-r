@@ -2,6 +2,12 @@
 
 Reverse-chronological log of LuxPilot customizations on branch `luxpilot`.
 
+## 2026-12-23
+### Added
+- Read-only/admin-only group AI permission toggle inside `composer-locked-banner` (`src/ui/composer.rs`, `8ae6040`).
+- `auto_read_labels: Vec<String>` in `LuxPilotConfig`, `labels` in `ThreadCatalogItem`, `label_names_for_thread()`, `resolve_route_with_labels()` wired across all 8 call sites, `auto_read_labels` + optional `routes` support in `PUT /api/bridge/routes`, and 2 unit tests (`src/luxpilot.rs`, `8ae6040`).
+- CI run `51255319297`: Linux & Windows passed; macOS was auto-cancelled while queued.
+
 ## 2026-12-22
 ### Added
 - 3-state per-conversation AI permission toggle (`AI: Off` / `AI: Read` / `AI: Reply`, EN/VI localized) in `src/ui/composer.rs` and `src/luxpilot.rs` (`6c0c6cd`), backed by `config_write_lock()` + `mutate_and_save_config_at()` (shared with `PUT /api/bridge/routes` and `refresh_config_if_changed()`), non-blocking `cycle_active_thread_permission()`, and 2 unit tests.
