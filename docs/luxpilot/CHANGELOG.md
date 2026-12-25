@@ -2,6 +2,15 @@
 
 Reverse-chronological log of LuxPilot customizations on branch `luxpilot`.
 
+## 2026-12-25
+### Added
+- In-app `auto_read_labels` toggle pill (`AI: Read` / `AI: Off`, EN/VI localized) per label row inside `LabelManagerModal` (`src/luxpilot.rs`, `src/ui/modals.rs`, `899e06b`), backed by `config_write_lock()` + `mutate_and_save_config_at()` off the UI thread, live `luxpilot.threads.json` refresh, and unit test `toggle_auto_read_label_unicode_case_insensitive_and_preserves_routes`.
+- Automated weekly + `workflow_dispatch` upstream sync workflow (`.github/workflows/luxpilot-sync-upstream.yml`, `899e06b`) that checks `todo-laterx/zalux-r`, dry-runs merge, runs Windows tests/Clippy, bundles pinned FFmpeg, generates `latest.json`, publishes a `Nicolasugoi/zalux-r` release, and opens/comments on a deduplicated `luxpilot-sync` GitHub Issue on conflict or failure.
+### Changed
+- Re-pointed `src/system/updater.rs` to `Nicolasugoi/zalux-r` and re-enabled `can_self_replace()` (`899e06b`, Option A; HTTPS + URL allowlist + mandatory SHA-256 enforced, optional Ed25519 secrets deferred).
+- CI run `51758680103` (`899e06b`): Linux, macOS, and Windows passed.
+- Recorded deployed Windows Release run `51258403934` (`d9ab2a0` / code `8ae6040`, `D:\zalux-r-windows-x64\zalux-r.exe`, `134,311,936` bytes, SHA-256 `66CA0932B5B426A57D02F8A5ED3E27A8EDED67BB241B6F0B0ECA0896B3DBA94C`).
+
 ## 2026-12-23
 ### Added
 - Read-only/admin-only group AI permission toggle inside `composer-locked-banner` (`src/ui/composer.rs`, `8ae6040`).

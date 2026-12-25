@@ -1,9 +1,9 @@
 # LuxPilot — Session Handoff
 
-- **Last updated:** `2026-12-23`
+- **Last updated:** `2026-12-25`
 - **Source platform:** Antigravity
-- **Baseline / Branch:** `Nicolasugoi/zalux-r` branch `luxpilot` (commit `8ae6040`, CI run `51255319297`: Linux & Windows **success**, macOS auto-cancelled while queued)
-- **Status:** Read-only group AI toggle and `auto_read_labels` routing are implemented and pushed (`8ae6040`); Linux & Windows CI passed (`51255319297`). Next: download Windows release artifact when `release.yml` completes and deploy to `D:\zalux-r-windows-x64\zalux-r.exe`.
+- **Baseline / Branch:** `Nicolasugoi/zalux-r` branch `luxpilot` (code commit `899e06b`, CI run `51758680103`: Linux, macOS & Windows **success**)
+- **Status:** In-app `LabelManagerModal` `auto_read_labels` toggle, Option A fork self-updater (`Nicolasugoi/zalux-r`), and automated upstream sync workflow (`.github/workflows/luxpilot-sync-upstream.yml`) are implemented and pushed (`899e06b`); CI run `51758680103` passed. Next: download Windows release artifact when `release.yml` completes and deploy to `D:\zalux-r-windows-x64\zalux-r.exe`.
 
 ## Completed
 - Implemented `src/luxpilot.rs` and minimal hooks across `Cargo.toml`, `crates/zalo-app/src/vault.rs`, `src/api.rs`, `src/app/store.rs`, `src/app/events.rs`, `src/app/chat_actions.rs`, `src/ui/composer.rs`, `src/system/updater.rs`, `src/main.rs`, and `.github/workflows/ci.yml`.
@@ -22,13 +22,18 @@
 - Deployed `D:\zalux-r-windows-x64\zalux-r.exe` (`132,443,648` bytes, SHA-256 `2B141B71FC90126FCBAA3DEE22A9D08108A7D45D85E2A112A8BE90F1BD043CF7`, Release run `50896437432`, artifact `17482055165`). Original backup `zalux-r.orig.exe` intact (`74CDEAEF...`).
 - Created standalone stdlib exporter `D:\zalux-r-windows-x64\export_muse.py` (reads `luxpilot_bearer_v1.me.zalo.lite.unofficial` from Windows Credential Manager, exits immediately when Zalux is closed, outputs `D:\zalux-r-windows-x64\zalo-export\YYYY-MM-DD.jsonl` + atomic `manifest.json` + `attachments/`). Verified live run: exported 109 messages from 3 allowed threads.
 
+- Deployed `D:\zalux-r-windows-x64\zalux-r.exe` (`134,311,936` bytes, SHA-256 `66CA0932B5B426A57D02F8A5ED3E27A8EDED67BB241B6F0B0ECA0896B3DBA94C`, Release run `51258403934`, commit `d9ab2a0` / code `8ae6040`). Original backup `zalux-r.orig.exe` intact (`74CDEAEF5E97BD0B1B7973CE7689F99D73C4EC73166363A8131163C1AA1DE938`).
+- Implemented **in-app `auto_read_labels` toggle**, **Option A fork self-updater**, and **automated upstream sync workflow** (`899e06b`):
+  - `src/luxpilot.rs` + `src/ui/modals.rs`: added compact `AI: Read` / `AI: Off` pill button per row in `LabelManagerModal` (reusing `config_write_lock()` + `mutate_and_save_config_at()` off the UI thread, trim + Unicode `.to_lowercase()` matching, refreshes `luxpilot.threads.json` and active thread badges while explicit route overrides still win). Added unit test `toggle_auto_read_label_unicode_case_insensitive_and_preserves_routes`.
+  - `src/system/updater.rs`: re-pointed `GITHUB_REPO`, manifest, API, release, and issue URLs to `Nicolasugoi/zalux-r` and restored `can_self_replace()` (`!matches!(self, Self::SystemPackage)`). HTTPS + repo URL allowlist + mandatory SHA-256 enforced; Ed25519 signing secrets deferred (workflow embeds `ZALUX_UPDATER_PUBKEY` only when both `UPDATER_SIGNING_KEY` and `UPDATER_PUBLIC_KEY` are set).
+  - `.github/workflows/luxpilot-sync-upstream.yml`: weekly (`0 2 * * 1`) + `workflow_dispatch` sync from `todo-laterx/zalux-r` that dry-runs merge, runs Windows checks/Clippy, bundles pinned FFmpeg, generates `latest.json`, pushes verified `luxpilot`, publishes a GitHub Release on `Nicolasugoi/zalux-r`, and opens/comments on a deduplicated `luxpilot-sync` GitHub Issue on merge conflict or CI failure.
+
 ## Exact Stop Point
-- **UI gap discovered:** On read-only/admin-only groups showing `"Only group owners and admins can send messages in this group"`, Zalux hides `ComposerView::render_action_row`, so `luxpilot::render_permission_toggle` is not visible and users cannot turn on `AI: Read`.
-- **Missing feature:** Tag/label-based auto-assignment (`auto_read_labels: Vec<String>` in `LuxPilotConfig`) so labeled conversations automatically resolve to `AI: Read` (`RouteMode::IngestRoom`) unless overridden by an explicit route.
+- **Ed25519 updater signing (deferred):** Releases currently use HTTPS + `Nicolasugoi/zalux-r` URL allowlist + mandatory SHA-256 only. To enable Ed25519 later, add **both** `UPDATER_SIGNING_KEY` and `UPDATER_PUBLIC_KEY` repository secrets together.
 - **Muse workflow updated (ADR-009):** Live customer reply consulting via Muse is **paused**. Focus is now listing ingestion: 1-minute `(thread_id, sender_id)` grouping + `reply_to` → visual review preview → dedicated Zalo bot/chat as canonical override for ambiguous items (keeping original `owner_label`/`source_tag`, asking when ≥2 match, allowing brand-new rooms).
 - **Transport agreed with Muse:** One-shot Windows Task Scheduler + `rclone copy` (never `sync`, narrow `drive.file` scope, upload order: attachments → day JSONL → `manifest.json` last), **after** sample validation passes.
 
 ## Next Steps (Executable)
-1. In `src/ui/composer.rs` (or chat header), also render `luxpilot::render_permission_toggle` on the read-only locked banner (`"Only group owners and admins can send messages in this group"`) for active non-Cloud/non-OA threads.
-2. In `src/luxpilot.rs`, add `auto_read_labels: Vec<String>` (`#[serde(default)]`) to `LuxPilotConfig`, inspect how Zalux stores labels/tags on `Thread`/`AppStore`, update `resolve_route()` priority (explicit route → `auto_read_labels` match to `IngestRoom` → fallback), expose optional `auto_read_labels` in `GET/PUT /api/bridge/routes`, and reflect it in `active_thread_route_mode()`.
-3. Ensure `export_muse.py` / `:8766` discovers both explicit and label-matched `AI: Read` threads. Add unit tests, push to `origin luxpilot` only, verify CI passes, and update `docs/luxpilot/`.
+1. Download the new Windows-only `zalux-r.exe` artifact from the dispatched `release.yml` run on `luxpilot`, verify SHA-256, and deploy to `D:\zalux-r-windows-x64\zalux-r.exe` (keep `zalux-r.orig.exe`, `bin/ffmpeg.exe`, and `bin/ffprobe.exe` intact).
+2. Smoke-test the `AI: Read` / `AI: Off` pill inside `LabelManagerModal` (Settings/Manage Labels) and confirm labeled threads update their badge and `luxpilot.threads.json` immediately.
+3. Optionally configure `UPDATER_SIGNING_KEY` and `UPDATER_PUBLIC_KEY` secrets to turn on Ed25519 release signing in `luxpilot-sync-upstream.yml`, and monitor the first Monday `02:00 UTC` (or manual `workflow_dispatch`) sync run.
