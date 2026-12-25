@@ -1,0 +1,340 @@
+name: LuxPilot Upstream Sync & Windows Release
+
+on:
+  schedule:
+    # Weekly check every Monday at 02:00 UTC.
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: 'Specific upstream tag from todo-laterx/zalux-r (blank = latest release)'
+        type: string
+        default: ''
+      force_publish:
+        description: 'Rebuild and publish even if this tag already exists on Nicolasugoi/zalux-r'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: luxpilot-sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: todo-laterx/zalux-r
+
+jobs:
+  check-upstream:
+    name: Check upstream & dry-run merge
+    runs-on: ubuntu-latest
+    outputs:
+      should_sync: ${{ steps.check.outputs.should_sync }}
+      upstream_tag: ${{ steps.check.outputs.upstream_tag }}
+      needs_merge: ${{ steps.check.outputs.needs_merge }}
+    steps:
+      - name: Resolve latest upstream release tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ inputs.target_tag }}
+          FORCE_PUBLISH: ${{ inputs.force_publish }}
+        run: |
+          set -euo pipefail
+          if [ -n "$TARGET_TAG" ]; then
+            TAG="$TARGET_TAG"
+          else
+            TAG="$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest" | jq -r '.tag_name')"
+          fi
+          if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
+            echo "Could not resolve upstream tag" >&2
+            exit 1
+          fi
+          echo "upstream_tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          if [ "$FORCE_PUBLISH" != "true" ]; then
+            HTTP_CODE="$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${GH_TOKEN}" "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")"
+            if [ "$HTTP_CODE" = "200" ]; then
+              echo "Release ${TAG} already published on ${GITHUB_REPOSITORY}; skipping."
+              echo "already_released=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "already_released=false" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout luxpilot branch
+        if: steps.resolve.outputs.already_released != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: luxpilot
+          fetch-depth: 0
+
+      - name: Dry-run merge upstream tag into luxpilot
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.upstream_tag }}
+          ALREADY_RELEASED: ${{ steps.resolve.outputs.already_released }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          echo "upstream_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if [ "$ALREADY_RELEASED" = "true" ]; then
+            echo "should_sync=false" >> "$GITHUB_OUTPUT"
+            echo "needs_merge=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch "https://github.com/${UPSTREAM_REPO}.git" "refs/tags/${TAG}:refs/tags/${TAG}"
+
+          if git merge-base --is-ancestor "refs/tags/${TAG}" HEAD; then
+            echo "Tag ${TAG} is already an ancestor of luxpilot."
+            echo "should_sync=true" >> "$GITHUB_OUTPUT"
+            echo "needs_merge=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          set +e
+          git merge --no-commit --no-ff "refs/tags/${TAG}"
+          MERGE_RC=$?
+          set -e
+
+          if [ "$MERGE_RC" -ne 0 ]; then
+            CONFLICTS="$(git diff --name-only --diff-filter=U | sed 's/^/- `/; s/$/`/' || true)"
+            git merge --abort || true
+            TITLE="[LuxPilot Sync] Merge conflict syncing upstream ${TAG}"
+            BODY="$(printf "Automated merge of \`%s\` tag \`%s\` into \`luxpilot\` hit conflicts. Nothing was pushed or published.\n\n**Conflicting files:**\n%s\n\n**Run:** %s\n\n**Manual resolution:**\n\`\`\`powershell\ngit checkout luxpilot\ngit fetch https://github.com/%s.git tag %s\ngit merge %s\n# resolve conflicts, verify CI, and push to origin luxpilot\n\`\`\`\n" "$UPSTREAM_REPO" "$TAG" "$CONFLICTS" "$RUN_URL" "$UPSTREAM_REPO" "$TAG" "$TAG")"
+
+            # Ensure label exists (ignore error if already present)
+            curl -fsS -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/labels" \
+              -d '{"name":"luxpilot-sync","color":"f59e0b","description":"Automated upstream sync alerts"}' >/dev/null 2>&1 || true
+
+            EXISTING_NUM="$(curl -fsS \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/issues?state=open&labels=luxpilot-sync&per_page=50" \
+              | jq -r --arg t "$TITLE" '.[] | select(.title == $t) | .number' | head -n 1)"
+
+            if [ -n "$EXISTING_NUM" ]; then
+              curl -fsS -X POST \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${GITHUB_REPOSITORY}/issues/${EXISTING_NUM}/comments" \
+                -d "$(jq -n --arg body "$BODY" '{body:$body}')" >/dev/null
+            else
+              curl -fsS -X POST \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${GITHUB_REPOSITORY}/issues" \
+                -d "$(jq -n --arg title "$TITLE" --arg body "$BODY" '{title:$title,body:$body,labels:["luxpilot-sync"]}')" >/dev/null
+            fi
+            echo "Merge conflict detected for ${TAG}; opened/updated GitHub Issue." >&2
+            echo "should_sync=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          git merge --abort || true
+          echo "should_sync=true" >> "$GITHUB_OUTPUT"
+          echo "needs_merge=true" >> "$GITHUB_OUTPUT"
+
+  build-and-publish-windows:
+    name: Merge, verify, build & publish Windows release
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_sync == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: luxpilot
+          fetch-depth: 0
+
+      - name: Merge upstream tag locally
+        shell: pwsh
+        env:
+          TAG: ${{ needs.check-upstream.outputs.upstream_tag }}
+          NEEDS_MERGE: ${{ needs.check-upstream.outputs.needs_merge }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($NEEDS_MERGE -eq "true") {
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git fetch "https://github.com/$env:UPSTREAM_REPO.git" "refs/tags/${env:TAG}:refs/tags/${env:TAG}"
+            git merge --no-ff "refs/tags/${env:TAG}" -m "chore(luxpilot): merge upstream $env:TAG"
+          }
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          key: luxpilot-sync-windows-x64
+
+      - name: Ensure Strawberry Perl, NASM & CMake
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            choco install cmake --installargs 'ADD_CMAKE_TO_PATH=System' -y
+          }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path "C:\Program Files\NASM\nasm.exe")) {
+              choco install nasm -y
+            }
+          }
+          if (Test-Path "C:\Program Files\NASM") {
+            "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          if (-not (Test-Path "C:\Strawberry\perl\bin\perl.exe")) {
+            choco install strawberryperl -y
+          }
+          "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Configure MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+          } catch {}
+
+      - name: Run Windows tests & Clippy gate
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --bin zalux-r -- --skip live
+          cargo test -p zalo-media --lib
+          cargo test -p zalo-app --lib session::tests::
+          cargo clippy --bin zalux-r -- -D clippy::correctness -D clippy::let_underscore_future
+
+      - name: Build Windows release binary
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+          SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
+          PUBLIC_KEY: ${{ secrets.UPDATER_PUBLIC_KEY }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          # Only embed ZALUX_UPDATER_PUBKEY when both secrets are configured, so updater never rejects unsigned manifests.
+          if (-not [string]::IsNullOrWhiteSpace($env:SIGNING_KEY) -and -not [string]::IsNullOrWhiteSpace($env:PUBLIC_KEY)) {
+            $env:ZALUX_UPDATER_PUBKEY = $env:PUBLIC_KEY
+            Write-Host "Embedding ZALUX_UPDATER_PUBKEY (Ed25519 signing enabled)."
+          } else {
+            Remove-Item Env:ZALUX_UPDATER_PUBKEY -ErrorAction SilentlyContinue
+            Write-Host "Ed25519 secrets not fully configured; using HTTPS + allowlist + mandatory SHA-256."
+          }
+          cargo build --release --bin zalux-r
+
+      - name: Fetch pinned FFmpeg essentials for Windows (ffmpeg.exe + ffprobe.exe)
+        shell: pwsh
+        run: |
+          $ffmpegUrl = "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip"
+          $expectedSha256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-win64-essentials.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-win64-extract"
+
+          Invoke-WebRequest -Uri $ffmpegUrl -OutFile $zipPath -UseBasicParsing
+          $actualSha256 = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "FFmpeg SHA-256 mismatch! expected=$expectedSha256 actual=$actualSha256"
+          }
+
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $ffmpegExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobeExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          $ffmpegLic = Get-ChildItem -Path $extractDir -Recurse -Filter "LICENSE" | Select-Object -First 1
+          if (-not $ffmpegExe -or -not $ffprobeExe) {
+            throw "ffmpeg.exe or ffprobe.exe not found inside FFmpeg archive"
+          }
+
+          New-Item -ItemType Directory -Force -Path dist/zalux-r-windows-x64/bin | Out-Null
+          Copy-Item $ffmpegExe.FullName dist/zalux-r-windows-x64/bin/ffmpeg.exe -Force
+          Copy-Item $ffprobeExe.FullName dist/zalux-r-windows-x64/bin/ffprobe.exe -Force
+          if ($ffmpegLic) {
+            Copy-Item $ffmpegLic.FullName dist/zalux-r-windows-x64/bin/FFMPEG-LICENSE.txt -Force
+          }
+
+      - name: Package portable zip and generate latest.json
+        shell: pwsh
+        env:
+          TAG: ${{ needs.check-upstream.outputs.upstream_tag }}
+          UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item target/release/zalux-r.exe dist/zalux-r-windows-x64/zalux-r.exe -Force
+          Copy-Item assets/zalux.ico dist/zalux-r-windows-x64/zalux.ico -Force
+          Copy-Item assets/zalux.png dist/zalux-r-windows-x64/zalux.png -Force
+          Compress-Archive -Path dist/zalux-r-windows-x64/* -DestinationPath release-assets/zalux-r-windows-x64.zip -Force
+
+          if (-not [string]::IsNullOrWhiteSpace($env:UPDATER_SIGNING_KEY)) {
+            python -m pip install "cryptography==51.0.1"
+          } else {
+            Remove-Item Env:UPDATER_SIGNING_KEY -ErrorAction SilentlyContinue
+          }
+
+          python scripts/generate-latest-json.py `
+            --version "$env:TAG" `
+            --repo "$env:GITHUB_REPOSITORY" `
+            --assets-dir release-assets `
+            --notes "LuxPilot Windows release synced with upstream $env:UPSTREAM_REPO $env:TAG."
+
+      - name: Push verified luxpilot branch
+        if: needs.check-upstream.outputs.needs_merge == 'true'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          git push origin HEAD:luxpilot
+
+      - name: Publish GitHub Release on fork
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ needs.check-upstream.outputs.upstream_tag }}
+          target_commitish: luxpilot
+          name: "LuxPilot ${{ needs.check-upstream.outputs.upstream_tag }} (Windows x64)"
+          body: "Automated Windows build of LuxPilot synced with upstream `todo-laterx/zalux-r` `${{ needs.check-upstream.outputs.upstream_tag }}`."
+          files: release-assets/*
+
+      - name: Open or update GitHub Issue on failure
+        if: failure()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check-upstream.outputs.upstream_tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept        = "application/vnd.github+json"
+          }
+          $title = "[LuxPilot Sync] Build/CI failed for upstream $env:TAG"
+          $body = "Automated Windows build/CI for upstream ``$env:UPSTREAM_REPO`` tag ``$env:TAG`` failed. ``luxpilot`` was not pushed and no release was published.`n`n**Run:** $env:RUN_URL"
+
+          try {
+            $lblBody = @{ name = "luxpilot-sync"; color = "f59e0b"; description = "Automated upstream sync alerts" } | ConvertTo-Json
+            Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/labels" -Headers $headers -Body $lblBody -ContentType "application/json" | Out-Null
+          } catch {}
+
+          $openIssues = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/issues?state=open&labels=luxpilot-sync&per_page=50" -Headers $headers
+          $existing = $openIssues | Where-Object { $_.title -eq $title } | Select-Object -First 1
+          if ($existing) {
+            $cBody = @{ body = $body } | ConvertTo-Json
+            Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/issues/$($existing.number)/comments" -Headers $headers -Body $cBody -ContentType "application/json" | Out-Null
+          } else {
+            $iBody = @{ title = $title; body = $body; labels = @("luxpilot-sync") } | ConvertTo-Json
+            Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/issues" -Headers $headers -Body $iBody -ContentType "application/json" | Out-Null
+          }

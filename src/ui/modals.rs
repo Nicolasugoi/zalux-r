@@ -4641,6 +4641,7 @@ impl GlobalModalsView {
                     .unwrap_or(pal.accent);
 
                 let lb_name_for_edit = lb_name.clone();
+                let lb_name_for_toggle = lb_name.clone();
                 let lb_color_for_edit = lb_color.clone();
                 let labels_for_del = labels.clone();
 
@@ -4674,6 +4675,13 @@ impl GlobalModalsView {
                                 .text_color(pal.muted)
                                 .child(format!("{conv_cnt}")),
                         )
+                        .child(crate::luxpilot::render_label_auto_read_toggle(
+                            self.store.clone(),
+                            lid,
+                            lb_name_for_toggle,
+                            lang,
+                            pal,
+                        ))
                         .child(
                             div()
                                 .id(SharedString::from(format!("lbl-mgr-edit-{lid}")))

@@ -1466,6 +1466,155 @@ pub fn render_permission_toggle(
         .into_any_element()
 }
 
+fn is_label_auto_read(cfg: &LuxPilotConfig, label_name: &str) -> bool {
+    let norm = label_name.trim().to_lowercase();
+    !norm.is_empty()
+        && cfg
+            .auto_read_labels
+            .iter()
+            .any(|al| al.trim().to_lowercase() == norm)
+}
+
+fn toggle_auto_read_label(cfg: &mut LuxPilotConfig, label_name: &str) -> bool {
+    let trimmed = label_name.trim();
+    let norm = trimmed.to_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    let existed = cfg
+        .auto_read_labels
+        .iter()
+        .any(|al| al.trim().to_lowercase() == norm);
+    if existed {
+        cfg.auto_read_labels
+            .retain(|al| al.trim().to_lowercase() != norm);
+        false
+    } else {
+        cfg.auto_read_labels.push(trimmed.to_string());
+        cfg.enabled = true;
+        true
+    }
+}
+
+/// Toggles a label name inside `auto_read_labels` off the UI thread and refreshes UI + catalog.
+pub fn toggle_label_auto_read_async(store: Entity<AppStore>, label_name: String, cx: &mut App) {
+    let trimmed = label_name.trim().to_string();
+    if trimmed.is_empty() {
+        return;
+    }
+    let sess_gen = store.read(cx).session_gen;
+    let cfg_cache = shared_cfg().clone();
+    let path = config_path();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<bool, String>>();
+
+    drop(spawn_bg(async move {
+        let res = tokio::task::spawn_blocking(move || {
+            let mut added = false;
+            mutate_and_save_config_at(&path, &cfg_cache, |c| {
+                added = toggle_auto_read_label(c, &trimmed);
+            })
+            .map(|_| added)
+        })
+        .await;
+        let out = match res {
+            Ok(Ok(added)) => Ok(added),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(e.to_string()),
+        };
+        let _ = tx.send(out);
+    }));
+
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        let Ok(res) = rx.await else {
+            return;
+        };
+        if let Err(err) = res {
+            tracing::warn!("[luxpilot] failed to toggle auto_read_labels: {err}");
+            return;
+        }
+        let threads = store.update(cx, |s, cx| {
+            if s.session_gen != sess_gen {
+                return None;
+            }
+            cx.notify();
+            Some(s.threads.clone())
+        });
+        if let Some(threads) = threads {
+            sync_threads_catalog(&threads);
+        }
+    })
+    .detach();
+}
+
+/// Renders a compact `AI: Read` / `AI: Off` pill inside `LabelManagerModal` rows.
+pub fn render_label_auto_read_toggle(
+    store: Entity<AppStore>,
+    label_id: i64,
+    label_name: String,
+    lang: Lang,
+    pal: Palette,
+) -> AnyElement {
+    let cfg = current_config();
+    let active = is_label_auto_read(&cfg, &label_name);
+    let (icon_kind, label, tip, bg, border, fg) = if active {
+        (
+            IconKind::Eye,
+            t(lang, "AI: Đọc", "AI: Read"),
+            t(
+                lang,
+                "Tự động bật chế độ Đọc cho hội thoại mang thẻ này (trừ khi đã đặt AI: Tắt / AI: Gợi ý riêng). Bấm để tắt.",
+                "Auto-enables Read mode for chats with this label (explicit AI: Off / AI: Reply overrides still win). Click to disable.",
+            ),
+            hexa(0x10b981, 0.14),
+            hexa(0x10b981, 0.35),
+            pal.green,
+        )
+    } else {
+        (
+            IconKind::EyeOff,
+            t(lang, "AI: Tắt", "AI: Off"),
+            t(
+                lang,
+                "Bấm để tự động bật chế độ Đọc (AI: Read) cho mọi hội thoại mang thẻ này.",
+                "Click to auto-enable Read mode (AI: Read) for all chats with this label.",
+            ),
+            pal.surface2,
+            pal.border,
+            pal.text2,
+        )
+    };
+
+    div()
+        .id(SharedString::from(format!("luxpilot-lbl-toggle-{label_id}")))
+        .h(px(24.0))
+        .px(px(7.0))
+        .rounded(px(6.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .flex_shrink_0()
+        .cursor_pointer()
+        .hover(move |s| s.border_color(pal.border_strong))
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            toggle_label_auto_read_async(store.clone(), label_name.clone(), cx);
+        })
+        .child(icon(icon_kind, 12.0, fg))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .into_any_element()
+}
+
 /// Renders the compact `AI Gợi ý` pill inside `ComposerView::render_action_row`.
 pub fn render_ai_pill(
     store: Entity<AppStore>,
@@ -2480,5 +2629,56 @@ mod tests {
             &["Bạn bè".into()],
         );
         assert_eq!(none.mode, RouteMode::Ignore);
+    }
+
+    #[test]
+    fn toggle_auto_read_label_unicode_case_insensitive_and_preserves_routes() {
+        let mut cfg = LuxPilotConfig {
+            enabled: false,
+            routes: vec![
+                GroupRoute {
+                    group_id: "g_off".into(),
+                    group_name: "Muted".into(),
+                    owner_label: String::new(),
+                    source_tag: String::new(),
+                    mode: RouteMode::Ignore,
+                },
+                GroupRoute {
+                    group_id: "g_reply".into(),
+                    group_name: "Customer".into(),
+                    owner_label: "Lead".into(),
+                    source_tag: "vip".into(),
+                    mode: RouteMode::CustomerChat,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Blank label is ignored.
+        assert!(!toggle_auto_read_label(&mut cfg, "   "));
+        assert!(!cfg.enabled);
+        assert!(cfg.auto_read_labels.is_empty());
+
+        // Add enables cfg.enabled and stores trimmed label name.
+        assert!(toggle_auto_read_label(&mut cfg, "  Nguồn phòng  "));
+        assert!(cfg.enabled);
+        assert!(is_label_auto_read(&cfg, "nguồn PHÒNG"));
+        assert_eq!(cfg.auto_read_labels, vec!["Nguồn phòng".to_string()]);
+
+        // Explicit route overrides still win while label auto-read is active.
+        let auto = resolve_route_with_labels(&cfg, "g_new", "CCMN", true, &["nguồn PHÒNG".into()]);
+        assert_eq!(auto.mode, RouteMode::IngestRoom);
+        let off = resolve_route_with_labels(&cfg, "g_off", "Muted", true, &["Nguồn phòng".into()]);
+        assert_eq!(off.mode, RouteMode::Ignore);
+        let reply =
+            resolve_route_with_labels(&cfg, "g_reply", "Customer", true, &["Nguồn phòng".into()]);
+        assert_eq!(reply.mode, RouteMode::CustomerChat);
+        assert_eq!(reply.source_tag, "vip");
+
+        // Toggle off with different Unicode case removes entry and preserves explicit routes & enabled.
+        assert!(!toggle_auto_read_label(&mut cfg, "  nguồn PHÒNG  "));
+        assert!(cfg.auto_read_labels.is_empty());
+        assert!(cfg.enabled);
+        assert_eq!(cfg.routes.len(), 2);
     }
 }

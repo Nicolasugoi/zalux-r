@@ -28,16 +28,16 @@ use sha2::{Digest, Sha256};
 
 use crate::system::window_state;
 
-pub const GITHUB_REPO: &str = "todo-laterx/zalux-r";
-pub const GITHUB_URL: &str = "https://github.com/todo-laterx/zalux-r";
-pub const RELEASES_URL: &str = "https://github.com/todo-laterx/zalux-r/releases";
-pub const ISSUES_URL: &str = "https://github.com/todo-laterx/zalux-r/issues";
+pub const GITHUB_REPO: &str = "Nicolasugoi/zalux-r";
+pub const GITHUB_URL: &str = "https://github.com/Nicolasugoi/zalux-r";
+pub const RELEASES_URL: &str = "https://github.com/Nicolasugoi/zalux-r/releases";
+pub const ISSUES_URL: &str = "https://github.com/Nicolasugoi/zalux-r/issues";
 pub const LATEST_MANIFEST_URL: &str =
-    "https://github.com/todo-laterx/zalux-r/releases/latest/download/latest.json";
+    "https://github.com/Nicolasugoi/zalux-r/releases/latest/download/latest.json";
 pub const LATEST_API_URL: &str =
-    "https://api.github.com/repos/todo-laterx/zalux-r/releases/latest";
+    "https://api.github.com/repos/Nicolasugoi/zalux-r/releases/latest";
 pub const RELEASES_API_URL: &str =
-    "https://api.github.com/repos/todo-laterx/zalux-r/releases?per_page=15";
+    "https://api.github.com/repos/Nicolasugoi/zalux-r/releases?per_page=15";
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -59,8 +59,7 @@ pub enum InstallKind {
 
 impl InstallKind {
     pub fn can_self_replace(&self) -> bool {
-        // Notify-only on LuxPilot branch so upstream releases never overwrite local bridge binary.
-        false
+        !matches!(self, Self::SystemPackage)
     }
 }
 
@@ -1219,13 +1218,13 @@ mod tests {
     #[test]
     fn download_url_allowlist_blocks_http_and_untrusted_hosts() {
         assert!(is_allowed_download_url(
-            "https://github.com/todo-laterx/zalux-r/releases/download/v2.0.0/zalux.AppImage"
+            "https://github.com/Nicolasugoi/zalux-r/releases/download/v2.0.0/zalux.AppImage"
         ));
         assert!(is_allowed_download_url(
             "https://objects.githubusercontent.com/github-production-release-asset/foo"
         ));
         assert!(!is_allowed_download_url(
-            "http://github.com/todo-laterx/zalux-r/releases/download/v2.0.0/zalux.AppImage"
+            "http://github.com/Nicolasugoi/zalux-r/releases/download/v2.0.0/zalux.AppImage"
         ));
         assert!(!is_allowed_download_url(
             "https://github.com/evil-user/zalux-r/releases/download/v2.0.0/zalux.AppImage"
@@ -1259,7 +1258,7 @@ mod tests {
             "pub_date": "2026-12-09T12:00:00Z",
             "platforms": {
                 "linux-x86_64-appimage": {
-                    "url": "https://github.com/todo-laterx/zalux-r/releases/download/v2.1.0/Zalux-2.1.0-x86_64.AppImage",
+                    "url": "https://github.com/Nicolasugoi/zalux-r/releases/download/v2.1.0/Zalux-2.1.0-x86_64.AppImage",
                     "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                     "sig": "AAAA",
                     "size": 25000000
@@ -1276,7 +1275,7 @@ mod tests {
         assert!(missing_plat.asset_url.is_none());
         assert_eq!(
             missing_plat.release_url,
-            "https://github.com/todo-laterx/zalux-r/releases/tag/v2.1.0"
+            "https://github.com/Nicolasugoi/zalux-r/releases/tag/v2.1.0"
         );
 
         let bad_json = r#"{
