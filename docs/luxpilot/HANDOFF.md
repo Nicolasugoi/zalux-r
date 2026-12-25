@@ -2,8 +2,8 @@
 
 - **Last updated:** `2026-12-25`
 - **Source platform:** Antigravity
-- **Baseline / Branch:** `Nicolasugoi/zalux-r` branch `luxpilot` (code commit `ece8ca9`, CI run `51770308524`: Linux & Windows **success**, macOS auto-cancelled in queue; Release run `51772898865`: **success**)
-- **Status:** Deployed `D:\zalux-r-windows-x64\zalux-r.exe` (`ece8ca9`, SHA-256 `C3AE92AB0964F19622FA8EF418FAF76895C434DCEE68076AE42A7CA23190C564`) with 3-state `AI: Off` / `AI: Read` / `AI: Reply` label toggle (`auto_reply_labels` + `auto_read_labels`), Option A fork self-updater (`Nicolasugoi/zalux-r`), and automated upstream sync workflow (`.github/workflows/luxpilot-sync-upstream.yml`).
+- **Baseline / Branch:** `Nicolasugoi/zalux-r` branch `luxpilot` (code commits `f2f8806` + `05c19d6`, Windows-only CI run `51797435439`: **success**)
+- **Status:** Added 1-line one-shot AI steering input, per-customer notes (`customer_notes`), `custom_instructions`, and `GET /api/bridge/recalls` in `zalux-r` (`05c19d6`, CI `51797435439` **success**); matching `InquiryRequest` + `AppSettings.reply_custom_instructions` Settings UI in separate companion repo `Real_estate` (`core-types`, `core-ai`, `ui/dist` all verified); Phase 3 `export_muse.py` updated (`/api/bridge/threads` + `chat.undo` + recall polling), `validate_zalo_export.py` added, and draft `sync_muse_drive.ps1` created (not installed/scheduled).
 
 ## Completed
 - Implemented `src/luxpilot.rs` and minimal hooks across `Cargo.toml`, `crates/zalo-app/src/vault.rs`, `src/api.rs`, `src/app/store.rs`, `src/app/events.rs`, `src/app/chat_actions.rs`, `src/ui/composer.rs`, `src/system/updater.rs`, `src/main.rs`, and `.github/workflows/ci.yml`.
@@ -33,7 +33,11 @@
 - **Muse workflow updated (ADR-009):** Live customer reply consulting via Muse is **paused**. Focus is now listing ingestion: 1-minute `(thread_id, sender_id)` grouping + `reply_to` → visual review preview → dedicated Zalo bot/chat as canonical override for ambiguous items (keeping original `owner_label`/`source_tag`, asking when ≥2 match, allowing brand-new rooms).
 - **Transport agreed with Muse:** One-shot Windows Task Scheduler + `rclone copy` (never `sync`, narrow `drive.file` scope, upload order: attachments → day JSONL → `manifest.json` last), **after** sample validation passes.
 
+- **Muse sample validation:** `validate_zalo_export.py` checked 36 day files, 109 lines, 3 threads, 75 attachments (anonymized 1-min grouping: 63 bursts, 20 multi-message bursts). Schema, timestamps, IDs, and manifest passed; 4 attachment files referenced in `2026-12-22.jsonl` lines 4–7 are missing locally (`8628013861609_[Ảnh].jpg` etc.).
+- **Edits / recalls:** Zalo has no edit event (`edited` stays `false`). Recalls emit `chat-event` `type == "recall"` (`chat.undo`), now tracked by `GET /api/bridge/recalls` and consumed by `export_muse.py`.
+- **Transport:** `rclone` is not installed on `PATH`; `D:\zalux-r-windows-x64\sync_muse_drive.ps1` is a draft only (not scheduled).
+
 ## Next Steps (Executable)
-1. Download the new Windows-only `zalux-r.exe` artifact from the dispatched `release.yml` run on `luxpilot`, verify SHA-256, and deploy to `D:\zalux-r-windows-x64\zalux-r.exe` (keep `zalux-r.orig.exe`, `bin/ffmpeg.exe`, and `bin/ffprobe.exe` intact).
-2. Smoke-test the `AI: Read` / `AI: Off` pill inside `LabelManagerModal` (Settings/Manage Labels) and confirm labeled threads update their badge and `luxpilot.threads.json` immediately.
-3. Optionally configure `UPDATER_SIGNING_KEY` and `UPDATER_PUBLIC_KEY` secrets to turn on Ed25519 release signing in `luxpilot-sync-upstream.yml`, and monitor the first Monday `02:00 UTC` (or manual `workflow_dispatch`) sync run.
+1. Download the Windows-only `zalux-r.exe` artifact from the dispatched `release.yml` run on `luxpilot`, replace `D:\zalux-r-windows-x64\zalux-r.exe` (keep `zalux-r.orig.exe`, `bin/ffmpeg.exe`, `bin/ffprobe.exe`), and rebuild/restart `Real_estate` (`127.0.0.1:8765`).
+2. Smoke-test on an `AI: Reply` thread: 1-line `Steer AI` input (clears on `Enter`/`AI Suggest`), `Note` pill save/clear/switch-thread persistence, and `Real_estate` Settings `Default AI Reply Instructions`.
+3. Investigate/re-export or clean up the 4 missing attachments in `2026-12-22.jsonl`, then install `rclone` (`drive.file` scope) and enable `sync_muse_drive.ps1` in Task Scheduler when ready.

@@ -4,6 +4,9 @@ Reverse-chronological log of LuxPilot customizations on branch `luxpilot`.
 
 ## 2026-12-25
 ### Added
+- 1-line one-shot AI steering input (`Steer AI…`, clears on `Enter`/`AI Suggest`), per-customer note toggle/bar (`customer_notes` in `luxpilot.json`), optional `custom_instructions` forwarding, and bearer-auth `GET /api/bridge/recalls` ring endpoint (`src/luxpilot.rs`, `src/ui/composer.rs`, `f2f8806`, `05c19d6` fixing `pal.line` → `pal.border`). Windows-only CI run `51797435439`: **success**.
+- Companion `Real_estate` repo: optional `custom_instructions`, `customer_note`, `steering_prompt` on `InquiryRequest` (`reply_agent.rs` injects them subordinate to hard privacy rules and relaxes `acknowledgment` 1-sentence limit when steered) + `AppSettings.reply_custom_instructions` visual field in Settings UI (`core-types`, `core-ai`, `ui/dist` verified).
+- Phase 3 Muse export: updated `D:\zalux-r-windows-x64\export_muse.py` (`/api/bridge/threads`, `chat.undo` → `deleted: true`, post-export `/api/bridge/recalls` polling), added stdlib `validate_zalo_export.py` (`--preview-groups`), and drafted `sync_muse_drive.ps1` (not installed/scheduled).
 - `auto_reply_labels: Vec<String>` in `LuxPilotConfig` and `UpdateRoutesPayload` (`PUT /api/bridge/routes`), upgrading the `LabelManagerModal` pill to a 3-state toggle (`AI: Off` → `AI: Read` → `AI: Reply` → `AI: Off`, `src/luxpilot.rs`, `ece8ca9`). Explicit route overrides still win over label rules; `auto_reply_labels` takes precedence over `auto_read_labels`.
 - Deployed Windows Release run `51772898865` (`ece8ca9`, artifact `17844746482`, `D:\zalux-r-windows-x64\zalux-r.exe`, SHA-256 `C3AE92AB0964F19622FA8EF418FAF76895C434DCEE68076AE42A7CA23190C564`); backup `zalux-r.orig.exe` intact (`74CDEAEF...`).
 - CI run `51770308524` (`ece8ca9`): Linux & Windows passed; macOS was auto-cancelled while queued.

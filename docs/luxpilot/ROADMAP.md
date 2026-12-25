@@ -27,12 +27,13 @@ Status tags: `[x]` done · `[~]` in progress / partially ready · `[ ]` planned 
 ## Phase 3 · Muse AI Export & Read/Scan Workflow
 - [x] Define export contract in `zalo-message-reading-and-scanning.md` (daily `YYYY-MM-DD.jsonl`, Asia/Saigon, atomic `manifest.json`, persistent cursor, attachments)
 - [x] Build standalone `export_muse.py` polling `GET http://127.0.0.1:8766/api/bridge/messages` (exits immediately when Zalux closed; exported 109 test messages)
-- [~] Validate sample export with Muse `validate_zalo_export.py` (1-min grouping + preview + Zalo bot fallback)
-- [ ] Configure one-shot Windows Task Scheduler + `rclone copy` (attachments → JSONL → `manifest.json` last, `drive.file` scope) after validation passes
-- [ ] Verify whether `src/api.rs` emits separate edit/recall events for `edited: true` / `deleted: true` lines
+- [~] Validate sample export with `validate_zalo_export.py` (36 files / 109 lines / 63 bursts checked; schema & manifest OK, 4 missing attachments in `2026-12-22.jsonl`)
+- [~] Draft safe one-shot Windows Task Scheduler + `rclone copy` script (`D:\zalux-r-windows-x64\sync_muse_drive.ps1` created as draft; not installed/scheduled yet)
+- [x] Verify edit/recall events (`src/api.rs` / `crates/zalo-app/src/live.rs`: no edit event; `chat.undo` emits `recall`) and add `GET /api/bridge/recalls` consumed by `export_muse.py` (`f2f8806`, `05c19d6`)
 
 ## Phase 4 · Optional Enhancements & Companion Backend Follow-ups
-- [ ] Optional 1-line prompt box next to `AI Suggest` ("Photoshop Generative Fill" style: empty = default reply, typed = steered reply)
-- [ ] `Real_estate` backend: implement `POST /api/integrations/zalo/message` (`ZaloMessageEnvelope`, dedup on `(group_id, message_id)`)
+- [x] Optional 1-line prompt box next to `AI Suggest` ("Photoshop Generative Fill" style: one-shot clear on `Enter`/click, `f2f8806`, `05c19d6`)
+- [x] Per-customer notes (`customer_notes` in `luxpilot.json` + composer `Note` toggle/bar) & configurable `custom_instructions` (`luxpilot.json` + `Real_estate` Settings UI `reply_custom_instructions`) (`f2f8806`, `05c19d6`)
+- [ ] `Real_estate` backend: implement `POST /api/integrations/zalo/message` *(deferred — Muse-first ingestion active)*
 - [ ] LuxPilot Map Image Delivery: call `POST http://127.0.0.1:8765/api/properties/:uuid/route-image` and send privacy-safe route PNG on explicit broker click
 - [ ] Live end-to-end check of `AI Suggest` against rebuilt `Real_estate` (`127.0.0.1:8765`) + `v1.4.0` screenshot/OCR UI
