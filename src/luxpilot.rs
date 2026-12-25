@@ -156,6 +156,8 @@ pub struct LuxPilotConfig {
     pub suggest_max_age_secs: u64,
     #[serde(default)]
     pub auto_read_labels: Vec<String>,
+    #[serde(default)]
+    pub auto_reply_labels: Vec<String>,
     pub routes: Vec<GroupRoute>,
 }
 
@@ -171,6 +173,7 @@ impl Default for LuxPilotConfig {
             ingest_max_age_secs: 86_400,
             suggest_max_age_secs: 300,
             auto_read_labels: Vec::new(),
+            auto_reply_labels: Vec::new(),
             routes: Vec::new(),
         }
     }
@@ -509,6 +512,27 @@ fn resolve_route_with_labels(
             source_tag: route.source_tag.clone(),
             group_name: gname,
         };
+    }
+
+    if !cfg.auto_reply_labels.is_empty() && !thread_labels.is_empty() {
+        for lbl in thread_labels {
+            let lbl_norm = lbl.trim().to_lowercase();
+            if lbl_norm.is_empty() {
+                continue;
+            }
+            if cfg
+                .auto_reply_labels
+                .iter()
+                .any(|al| al.trim().to_lowercase() == lbl_norm)
+            {
+                return ResolvedRoute {
+                    mode: RouteMode::CustomerChat,
+                    owner_label: String::new(),
+                    source_tag: lbl.trim().to_string(),
+                    group_name: tname_trim.to_string(),
+                };
+            }
+        }
     }
 
     if !cfg.auto_read_labels.is_empty() && !thread_labels.is_empty() {
@@ -1466,37 +1490,54 @@ pub fn render_permission_toggle(
         .into_any_element()
 }
 
-fn is_label_auto_read(cfg: &LuxPilotConfig, label_name: &str) -> bool {
+fn label_auto_mode(cfg: &LuxPilotConfig, label_name: &str) -> RouteMode {
     let norm = label_name.trim().to_lowercase();
-    !norm.is_empty()
-        && cfg
-            .auto_read_labels
-            .iter()
-            .any(|al| al.trim().to_lowercase() == norm)
+    if norm.is_empty() {
+        return RouteMode::Ignore;
+    }
+    if cfg
+        .auto_reply_labels
+        .iter()
+        .any(|al| al.trim().to_lowercase() == norm)
+    {
+        RouteMode::CustomerChat
+    } else if cfg
+        .auto_read_labels
+        .iter()
+        .any(|al| al.trim().to_lowercase() == norm)
+    {
+        RouteMode::IngestRoom
+    } else {
+        RouteMode::Ignore
+    }
 }
 
-fn toggle_auto_read_label(cfg: &mut LuxPilotConfig, label_name: &str) -> bool {
+fn cycle_auto_label_mode(cfg: &mut LuxPilotConfig, label_name: &str) -> RouteMode {
     let trimmed = label_name.trim();
     let norm = trimmed.to_lowercase();
     if norm.is_empty() {
-        return false;
+        return RouteMode::Ignore;
     }
-    let existed = cfg
-        .auto_read_labels
-        .iter()
-        .any(|al| al.trim().to_lowercase() == norm);
-    if existed {
-        cfg.auto_read_labels
-            .retain(|al| al.trim().to_lowercase() != norm);
-        false
-    } else {
-        cfg.auto_read_labels.push(trimmed.to_string());
-        cfg.enabled = true;
-        true
+    let next = label_auto_mode(cfg, trimmed).next_permission();
+    cfg.auto_read_labels
+        .retain(|al| al.trim().to_lowercase() != norm);
+    cfg.auto_reply_labels
+        .retain(|al| al.trim().to_lowercase() != norm);
+    match next {
+        RouteMode::IngestRoom => {
+            cfg.auto_read_labels.push(trimmed.to_string());
+            cfg.enabled = true;
+        }
+        RouteMode::CustomerChat => {
+            cfg.auto_reply_labels.push(trimmed.to_string());
+            cfg.enabled = true;
+        }
+        RouteMode::Ignore => {}
     }
+    next
 }
 
-/// Toggles a label name inside `auto_read_labels` off the UI thread and refreshes UI + catalog.
+/// Cycles a label's auto-mode (`Off -> Read -> Reply -> Off`) off the UI thread and refreshes UI + catalog.
 pub fn toggle_label_auto_read_async(store: Entity<AppStore>, label_name: String, cx: &mut App) {
     let trimmed = label_name.trim().to_string();
     if trimmed.is_empty() {
@@ -1505,19 +1546,19 @@ pub fn toggle_label_auto_read_async(store: Entity<AppStore>, label_name: String,
     let sess_gen = store.read(cx).session_gen;
     let cfg_cache = shared_cfg().clone();
     let path = config_path();
-    let (tx, rx) = tokio::sync::oneshot::channel::<Result<bool, String>>();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<RouteMode, String>>();
 
     drop(spawn_bg(async move {
         let res = tokio::task::spawn_blocking(move || {
-            let mut added = false;
+            let mut next = RouteMode::Ignore;
             mutate_and_save_config_at(&path, &cfg_cache, |c| {
-                added = toggle_auto_read_label(c, &trimmed);
+                next = cycle_auto_label_mode(c, &trimmed);
             })
-            .map(|_| added)
+            .map(|_| next)
         })
         .await;
         let out = match res {
-            Ok(Ok(added)) => Ok(added),
+            Ok(Ok(next)) => Ok(next),
             Ok(Err(e)) => Err(e),
             Err(e) => Err(e.to_string()),
         };
@@ -1529,7 +1570,7 @@ pub fn toggle_label_auto_read_async(store: Entity<AppStore>, label_name: String,
             return;
         };
         if let Err(err) = res {
-            tracing::warn!("[luxpilot] failed to toggle auto_read_labels: {err}");
+            tracing::warn!("[luxpilot] failed to cycle label AI mode: {err}");
             return;
         }
         let threads = store.update(cx, |s, cx| {
@@ -1546,7 +1587,7 @@ pub fn toggle_label_auto_read_async(store: Entity<AppStore>, label_name: String,
     .detach();
 }
 
-/// Renders a compact `AI: Read` / `AI: Off` pill inside `LabelManagerModal` rows.
+/// Renders a compact 3-state `AI: Off` / `AI: Read` / `AI: Reply` pill inside `LabelManagerModal` rows.
 pub fn render_label_auto_read_toggle(
     store: Entity<AppStore>,
     label_id: i64,
@@ -1555,33 +1596,44 @@ pub fn render_label_auto_read_toggle(
     pal: Palette,
 ) -> AnyElement {
     let cfg = current_config();
-    let active = is_label_auto_read(&cfg, &label_name);
-    let (icon_kind, label, tip, bg, border, fg) = if active {
-        (
+    let mode = label_auto_mode(&cfg, &label_name);
+    let (icon_kind, label, tip, bg, border, fg) = match mode {
+        RouteMode::IngestRoom => (
             IconKind::Eye,
             t(lang, "AI: Đọc", "AI: Read"),
             t(
                 lang,
-                "Tự động bật chế độ Đọc cho hội thoại mang thẻ này (trừ khi đã đặt AI: Tắt / AI: Gợi ý riêng). Bấm để tắt.",
-                "Auto-enables Read mode for chats with this label (explicit AI: Off / AI: Reply overrides still win). Click to disable.",
+                "Tự động bật Đọc (AI: Read) cho hội thoại mang thẻ này. Bấm để chuyển sang AI: Gợi ý.",
+                "Auto-enables Read mode for chats with this label. Click to switch to AI: Reply.",
             ),
             hexa(0x10b981, 0.14),
             hexa(0x10b981, 0.35),
             pal.green,
-        )
-    } else {
-        (
+        ),
+        RouteMode::CustomerChat => (
+            IconKind::Sparkles,
+            t(lang, "AI: Gợi ý", "AI: Reply"),
+            t(
+                lang,
+                "Tự động bật Gợi ý trả lời (AI: Reply) cho hội thoại mang thẻ này (không tự gửi). Bấm để tắt.",
+                "Auto-enables Reply suggestions for chats with this label (never auto-sends). Click to turn off.",
+            ),
+            pal.accent_soft,
+            pal.accent_border,
+            pal.accent_fg,
+        ),
+        RouteMode::Ignore => (
             IconKind::EyeOff,
             t(lang, "AI: Tắt", "AI: Off"),
             t(
                 lang,
-                "Bấm để tự động bật chế độ Đọc (AI: Read) cho mọi hội thoại mang thẻ này.",
-                "Click to auto-enable Read mode (AI: Read) for all chats with this label.",
+                "Bấm để bật chế độ Đọc (AI: Read) hoặc Gợi ý trả lời (AI: Reply) theo thẻ này.",
+                "Click to cycle AI: Read / AI: Reply for all chats with this label.",
             ),
             pal.surface2,
             pal.border,
             pal.text2,
-        )
+        ),
     };
 
     div()
@@ -2118,6 +2170,7 @@ async fn handle_http_conn(mut stream: TcpStream, rt: RuntimeState, token: String
 struct UpdateRoutesPayload {
     default_1on1_mode: Option<DefaultOneOnOneMode>,
     auto_read_labels: Option<Vec<String>>,
+    auto_reply_labels: Option<Vec<String>>,
     routes: Option<Vec<GroupRoute>>,
 }
 
@@ -2176,6 +2229,9 @@ async fn dispatch_authenticated_route(
                     }
                     if let Some(al) = patch.auto_read_labels {
                         cfg.auto_read_labels = al;
+                    }
+                    if let Some(ar) = patch.auto_reply_labels {
+                        cfg.auto_reply_labels = ar;
                     }
                     if let Some(routes) = patch.routes {
                         cfg.routes = routes;
@@ -2655,15 +2711,17 @@ mod tests {
         };
 
         // Blank label is ignored.
-        assert!(!toggle_auto_read_label(&mut cfg, "   "));
+        assert_eq!(cycle_auto_label_mode(&mut cfg, "   "), RouteMode::Ignore);
         assert!(!cfg.enabled);
         assert!(cfg.auto_read_labels.is_empty());
+        assert!(cfg.auto_reply_labels.is_empty());
 
-        // Add enables cfg.enabled and stores trimmed label name.
-        assert!(toggle_auto_read_label(&mut cfg, "  Nguồn phòng  "));
+        // Off -> Read enables cfg.enabled and stores trimmed label name.
+        assert_eq!(cycle_auto_label_mode(&mut cfg, "  Nguồn phòng  "), RouteMode::IngestRoom);
         assert!(cfg.enabled);
-        assert!(is_label_auto_read(&cfg, "nguồn PHÒNG"));
+        assert_eq!(label_auto_mode(&cfg, "nguồn PHÒNG"), RouteMode::IngestRoom);
         assert_eq!(cfg.auto_read_labels, vec!["Nguồn phòng".to_string()]);
+        assert!(cfg.auto_reply_labels.is_empty());
 
         // Explicit route overrides still win while label auto-read is active.
         let auto = resolve_route_with_labels(&cfg, "g_new", "CCMN", true, &["nguồn PHÒNG".into()]);
@@ -2675,9 +2733,23 @@ mod tests {
         assert_eq!(reply.mode, RouteMode::CustomerChat);
         assert_eq!(reply.source_tag, "vip");
 
-        // Toggle off with different Unicode case removes entry and preserves explicit routes & enabled.
-        assert!(!toggle_auto_read_label(&mut cfg, "  nguồn PHÒNG  "));
+        // Read -> Reply moves label to auto_reply_labels and resolves to CustomerChat.
+        assert_eq!(cycle_auto_label_mode(&mut cfg, "  nguồn PHÒNG  "), RouteMode::CustomerChat);
         assert!(cfg.auto_read_labels.is_empty());
+        assert_eq!(cfg.auto_reply_labels, vec!["nguồn PHÒNG".to_string()]);
+        let auto_reply =
+            resolve_route_with_labels(&cfg, "g_new", "CCMN", true, &["Nguồn phòng".into()]);
+        assert_eq!(auto_reply.mode, RouteMode::CustomerChat);
+        // Explicit Off still wins over auto_reply_labels.
+        assert_eq!(
+            resolve_route_with_labels(&cfg, "g_off", "Muted", true, &["Nguồn phòng".into()]).mode,
+            RouteMode::Ignore
+        );
+
+        // Reply -> Off clears label and preserves explicit routes & enabled.
+        assert_eq!(cycle_auto_label_mode(&mut cfg, "Nguồn phòng"), RouteMode::Ignore);
+        assert!(cfg.auto_read_labels.is_empty());
+        assert!(cfg.auto_reply_labels.is_empty());
         assert!(cfg.enabled);
         assert_eq!(cfg.routes.len(), 2);
     }
