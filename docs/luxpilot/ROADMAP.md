@@ -22,6 +22,7 @@ Status tags: `[x]` done · `[~]` in progress / partially ready · `[ ]` planned 
 - [x] Add in-app `AI: Read` / `AI: Off` `auto_read_labels` toggle inside `LabelManagerModal` (`899e06b`, CI `51758680103`)
 - [x] Re-point in-app updater (`src/system/updater.rs`) to `Nicolasugoi/zalux-r` and re-enable `can_self_replace()` (`899e06b`)
 - [x] Add automated weekly upstream sync & Windows `LuxPilot` release workflow (`.github/workflows/luxpilot-sync-upstream.yml`) with deduplicated GitHub Issue alerts on conflict/failure (`899e06b`)
+- [x] Add `auto_reply_labels` and upgrade `LabelManagerModal` pill to 3-state `AI: Off` → `AI: Read` → `AI: Reply` (`ece8ca9`, CI `51770308524`, Release `51772898865`, deployed SHA-256 `C3AE92AB...`)
 
 ## Phase 3 · Muse AI Export & Read/Scan Workflow
 - [x] Define export contract in `zalo-message-reading-and-scanning.md` (daily `YYYY-MM-DD.jsonl`, Asia/Saigon, atomic `manifest.json`, persistent cursor, attachments)

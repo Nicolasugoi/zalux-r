@@ -4,6 +4,9 @@ Reverse-chronological log of LuxPilot customizations on branch `luxpilot`.
 
 ## 2026-12-25
 ### Added
+- `auto_reply_labels: Vec<String>` in `LuxPilotConfig` and `UpdateRoutesPayload` (`PUT /api/bridge/routes`), upgrading the `LabelManagerModal` pill to a 3-state toggle (`AI: Off` → `AI: Read` → `AI: Reply` → `AI: Off`, `src/luxpilot.rs`, `ece8ca9`). Explicit route overrides still win over label rules; `auto_reply_labels` takes precedence over `auto_read_labels`.
+- Deployed Windows Release run `51772898865` (`ece8ca9`, artifact `17844746482`, `D:\zalux-r-windows-x64\zalux-r.exe`, SHA-256 `C3AE92AB0964F19622FA8EF418FAF76895C434DCEE68076AE42A7CA23190C564`); backup `zalux-r.orig.exe` intact (`74CDEAEF...`).
+- CI run `51770308524` (`ece8ca9`): Linux & Windows passed; macOS was auto-cancelled while queued.
 - In-app `auto_read_labels` toggle pill (`AI: Read` / `AI: Off`, EN/VI localized) per label row inside `LabelManagerModal` (`src/luxpilot.rs`, `src/ui/modals.rs`, `899e06b`), backed by `config_write_lock()` + `mutate_and_save_config_at()` off the UI thread, live `luxpilot.threads.json` refresh, and unit test `toggle_auto_read_label_unicode_case_insensitive_and_preserves_routes`.
 - Automated weekly + `workflow_dispatch` upstream sync workflow (`.github/workflows/luxpilot-sync-upstream.yml`, `899e06b`) that checks `todo-laterx/zalux-r`, dry-runs merge, runs Windows tests/Clippy, bundles pinned FFmpeg, generates `latest.json`, publishes a `Nicolasugoi/zalux-r` release, and opens/comments on a deduplicated `luxpilot-sync` GitHub Issue on conflict or failure.
 ### Changed

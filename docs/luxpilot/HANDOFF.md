@@ -2,8 +2,8 @@
 
 - **Last updated:** `2026-12-25`
 - **Source platform:** Antigravity
-- **Baseline / Branch:** `Nicolasugoi/zalux-r` branch `luxpilot` (code commit `899e06b`, CI run `51758680103`: Linux, macOS & Windows **success**)
-- **Status:** In-app `LabelManagerModal` `auto_read_labels` toggle, Option A fork self-updater (`Nicolasugoi/zalux-r`), and automated upstream sync workflow (`.github/workflows/luxpilot-sync-upstream.yml`) are implemented and pushed (`899e06b`); CI run `51758680103` passed. Next: download Windows release artifact when `release.yml` completes and deploy to `D:\zalux-r-windows-x64\zalux-r.exe`.
+- **Baseline / Branch:** `Nicolasugoi/zalux-r` branch `luxpilot` (code commit `ece8ca9`, CI run `51770308524`: Linux & Windows **success**, macOS auto-cancelled in queue; Release run `51772898865`: **success**)
+- **Status:** Deployed `D:\zalux-r-windows-x64\zalux-r.exe` (`ece8ca9`, SHA-256 `C3AE92AB0964F19622FA8EF418FAF76895C434DCEE68076AE42A7CA23190C564`) with 3-state `AI: Off` / `AI: Read` / `AI: Reply` label toggle (`auto_reply_labels` + `auto_read_labels`), Option A fork self-updater (`Nicolasugoi/zalux-r`), and automated upstream sync workflow (`.github/workflows/luxpilot-sync-upstream.yml`).
 
 ## Completed
 - Implemented `src/luxpilot.rs` and minimal hooks across `Cargo.toml`, `crates/zalo-app/src/vault.rs`, `src/api.rs`, `src/app/store.rs`, `src/app/events.rs`, `src/app/chat_actions.rs`, `src/ui/composer.rs`, `src/system/updater.rs`, `src/main.rs`, and `.github/workflows/ci.yml`.
