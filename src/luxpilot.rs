@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Entity, FontWeight, SharedString, div};
+use gpui::{AnyElement, App, Entity, FontWeight, SharedString, Window, div};
+use gpui_component::input::{Input, InputState};
 use gpui_component::tooltip::Tooltip;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,6 +36,7 @@ pub const THREADS_CATALOG_FILENAME: &str = "luxpilot.threads.json";
 pub const USER_AGENT: &str = "LuxPilot/0.1";
 const BRIDGE_CHANNEL_CAP: usize = 256;
 const DEDUP_CAP: usize = 512;
+const MAX_RECALL_EVENTS: usize = 512;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
 const MAX_SEND_TEXT_CHARS: usize = 4000;
@@ -158,6 +160,10 @@ pub struct LuxPilotConfig {
     pub auto_read_labels: Vec<String>,
     #[serde(default)]
     pub auto_reply_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub custom_instructions: String,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub customer_notes: HashMap<String, String>,
     pub routes: Vec<GroupRoute>,
 }
 
@@ -174,6 +180,8 @@ impl Default for LuxPilotConfig {
             suggest_max_age_secs: 300,
             auto_read_labels: Vec::new(),
             auto_reply_labels: Vec::new(),
+            custom_instructions: String::new(),
+            customer_notes: HashMap::new(),
             routes: Vec::new(),
         }
     }
@@ -235,6 +243,13 @@ pub struct ChatSuggestion {
     pub matched_property: Option<MatchedPropertySummary>,
     pub received_ts_ms: i64,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecallEvent {
+    pub thread_id: String,
+    pub message_id: String,
+    pub recalled_at_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,6 +343,7 @@ struct RuntimeState {
     ui_tx: zalo_app::EventTx,
     http: reqwest::Client,
     rate_limiter: Arc<Mutex<SendRateLimiter>>,
+    recalls: Arc<Mutex<VecDeque<RecallEvent>>>,
 }
 
 static RUNTIME: OnceLock<RuntimeState> = OnceLock::new();
@@ -715,7 +731,10 @@ pub fn tap_events(
     drop(spawn_bg(async move {
         while let Some((ev, payload)) = raw_rx.recv().await {
             if ev == "chat-event"
-                && payload.get("type").and_then(|v| v.as_str()) == Some("message")
+                && matches!(
+                    payload.get("type").and_then(|v| v.as_str()),
+                    Some("message" | "recall")
+                )
             {
                 let _ = bridge_tx.try_send(payload.clone());
             }
@@ -734,6 +753,7 @@ fn ensure_worker_started(bridge_rx: mpsc::Receiver<Value>, ui_tx: zalo_app::Even
         ui_tx: ui_tx.clone(),
         http: build_http_client(),
         rate_limiter: Arc::new(Mutex::new(SendRateLimiter::default())),
+        recalls: Arc::new(Mutex::new(VecDeque::new())),
     });
     if WORKER_STARTED.set(()).is_ok() {
         let rt_clone = rt.clone();
@@ -854,6 +874,12 @@ async fn run_worker(rt: RuntimeState, mut bridge_rx: mpsc::Receiver<Value>) {
                 if !cfg.enabled {
                     continue;
                 }
+                if payload.get("type").and_then(|v| v.as_str()) == Some("recall") {
+                    if let Ok(mut ring) = rt.recalls.lock() {
+                        record_recall_event(&mut ring, &payload, now_epoch_ms());
+                    }
+                    continue;
+                }
                 handle_live_message(&rt, &cfg, &mut dedup, payload);
             }
         }
@@ -937,6 +963,7 @@ fn handle_live_message(
                     &msg.sender_uid,
                     &msg.sender,
                     trimmed_text,
+                    None,
                 )
                 .await;
             }
@@ -1042,6 +1069,73 @@ async fn post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     serde_json::from_slice::<Resp>(&bytes).map_err(|e| format!("invalid JSON response: {e}"))
 }
 
+fn record_recall_event(ring: &mut VecDeque<RecallEvent>, payload: &Value, now_ms: i64) {
+    let tid = payload
+        .get("thread_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if tid.is_empty() {
+        return;
+    }
+    let Some(ids) = payload.get("ids").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for id_val in ids {
+        let mid = match id_val {
+            Value::String(s) => s.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        if mid.is_empty() {
+            continue;
+        }
+        if ring.iter().any(|e| e.thread_id == tid && e.message_id == mid) {
+            continue;
+        }
+        if ring.len() >= MAX_RECALL_EVENTS {
+            ring.pop_front();
+        }
+        ring.push_back(RecallEvent {
+            thread_id: tid.to_string(),
+            message_id: mid,
+            recalled_at_ms: now_ms,
+        });
+    }
+}
+
+fn build_suggest_request_body(
+    cfg: &LuxPilotConfig,
+    tid: &str,
+    sender_id: &str,
+    sender_name: &str,
+    message_text: &str,
+    conv_lines: Vec<String>,
+    steering_prompt: Option<&str>,
+) -> Value {
+    let mut req_body = json!({
+        "channel": "zalo",
+        "sender_id": if sender_id.trim().is_empty() { tid } else { sender_id },
+        "sender_name": if sender_name.trim().is_empty() { Value::Null } else { Value::String(sender_name.to_string()) },
+        "message_text": message_text,
+        "conversation_history": conv_lines,
+        "language": cfg.reply_language.code(message_text),
+    });
+    if let Some(obj) = req_body.as_object_mut() {
+        let inst = cfg.custom_instructions.trim();
+        if !inst.is_empty() {
+            obj.insert("custom_instructions".to_string(), Value::String(inst.to_string()));
+        }
+        if let Some(note) = cfg.customer_notes.get(tid).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            obj.insert("customer_note".to_string(), Value::String(note.to_string()));
+        }
+        if let Some(steer) = steering_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("steering_prompt".to_string(), Value::String(steer.to_string()));
+        }
+    }
+    req_body
+}
+
 async fn fetch_and_emit_suggestion(
     http: &reqwest::Client,
     ui_tx: &zalo_app::EventTx,
@@ -1050,6 +1144,7 @@ async fn fetch_and_emit_suggestion(
     sender_id: &str,
     sender_name: &str,
     message_text: &str,
+    steering_prompt: Option<&str>,
 ) -> Result<(), String> {
     let base = validate_loopback_base_url(&cfg.real_estate_base_url)?;
     let tid_hist = tid.to_string();
@@ -1073,14 +1168,15 @@ async fn fetch_and_emit_suggestion(
         })
         .collect();
 
-    let req_body = json!({
-        "channel": "zalo",
-        "sender_id": if sender_id.trim().is_empty() { tid } else { sender_id },
-        "sender_name": if sender_name.trim().is_empty() { Value::Null } else { Value::String(sender_name.to_string()) },
-        "message_text": message_text,
-        "conversation_history": conv_lines,
-        "language": cfg.reply_language.code(message_text),
-    });
+    let req_body = build_suggest_request_body(
+        cfg,
+        tid,
+        sender_id,
+        sender_name,
+        message_text,
+        conv_lines,
+        steering_prompt,
+    );
 
     let url = format!("{base}/api/inquiries/suggest");
     let suggestion = match post_json::<Value, Value>(http, &url, &req_body, 12).await {
@@ -1203,8 +1299,77 @@ pub fn is_customer_chat_active(store: &Entity<AppStore>, cx: &App) -> bool {
         == RouteMode::CustomerChat
 }
 
+/// Returns `(thread_id, saved_note)` for the active `customer_chat` thread.
+pub fn active_customer_note(store: &Entity<AppStore>, cx: &App) -> Option<(String, String)> {
+    if !is_customer_chat_active(store, cx) {
+        return None;
+    }
+    let cfg = current_config();
+    let s = store.read(cx);
+    let th = s.active_thread()?;
+    let note = cfg.customer_notes.get(&th.id).cloned().unwrap_or_default();
+    Some((th.id.clone(), note))
+}
+
+/// Inserts, updates, or removes (when blank) a per-thread customer note on `cfg`.
+pub fn set_customer_note(cfg: &mut LuxPilotConfig, tid: &str, note: &str) {
+    let tid = tid.trim();
+    if tid.is_empty() {
+        return;
+    }
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        cfg.customer_notes.remove(tid);
+    } else {
+        cfg.customer_notes.insert(tid.to_string(), trimmed.to_string());
+    }
+}
+
+/// Persists a per-thread customer note off the UI thread and notifies observers.
+pub fn save_customer_note_async(
+    store: Entity<AppStore>,
+    tid: String,
+    note: String,
+    cx: &mut App,
+) {
+    let tid = tid.trim().to_string();
+    if tid.is_empty() {
+        return;
+    }
+    let Some(rt) = RUNTIME.get() else {
+        return;
+    };
+    let cfg_cache = rt.cfg.clone();
+    let sess_gen = store.read(cx).session_gen;
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        let tid_w = tid.clone();
+        let note_w = note.clone();
+        let saved = spawn_bg(async move {
+            tokio::task::spawn_blocking(move || {
+                mutate_and_save_config_at(&config_path(), &cfg_cache, move |cfg| {
+                    set_customer_note(cfg, &tid_w, &note_w);
+                })
+            })
+            .await
+        })
+        .await;
+        if matches!(saved, Ok(Ok(_))) {
+            let _ = store.update(cx, |s, cx| {
+                if s.session_gen == sess_gen {
+                    cx.notify();
+                }
+            });
+        }
+    })
+    .detach();
+}
+
 /// Triggers an on-demand `POST /api/inquiries/suggest` for the active `customer_chat` thread.
-pub fn request_manual_suggest(store: Entity<AppStore>, cx: &mut App) {
+pub fn request_manual_suggest(
+    store: Entity<AppStore>,
+    steering_prompt: Option<String>,
+    cx: &mut App,
+) {
     let cfg = current_config();
     if !cfg.enabled {
         return;
@@ -1253,6 +1418,7 @@ pub fn request_manual_suggest(store: Entity<AppStore>, cx: &mut App) {
             &last_msg.0,
             &sender_name,
             &last_msg.1,
+            steering_prompt.as_deref(),
         )
         .await;
     }));
@@ -1670,6 +1836,7 @@ pub fn render_label_auto_read_toggle(
 /// Renders the compact `AI Gợi ý` pill inside `ComposerView::render_action_row`.
 pub fn render_ai_pill(
     store: Entity<AppStore>,
+    steer_input: Entity<InputState>,
     busy: bool,
     lang: Lang,
     pal: Palette,
@@ -1701,10 +1868,16 @@ pub fn render_ai_pill(
             ))
             .build(window, cx)
         })
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
             cx.stop_propagation();
             if !busy {
-                request_manual_suggest(store.clone(), cx);
+                let raw = steer_input.read(cx).value().to_string();
+                let trimmed = raw.trim().to_string();
+                let steer_opt = (!trimmed.is_empty()).then_some(trimmed);
+                if !raw.is_empty() {
+                    steer_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+                }
+                request_manual_suggest(store.clone(), steer_opt, cx);
             }
         })
         .child(icon(IconKind::Sparkles, 13.0, pal.accent_fg))
@@ -1715,6 +1888,154 @@ pub fn render_ai_pill(
                 .text_color(pal.accent_fg)
                 .whitespace_nowrap()
                 .child(label),
+        )
+        .into_any_element()
+}
+
+/// Renders the compact `Ghi chú` / `Note` toggle pill next to `AI Suggest`.
+pub fn render_note_toggle(
+    has_note: bool,
+    open: bool,
+    lang: Lang,
+    pal: Palette,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let (bg, border, fg) = if open || has_note {
+        (pal.accent_soft, pal.accent_border, pal.accent_fg)
+    } else {
+        (pal.surface2, pal.line, pal.text2)
+    };
+    div()
+        .id("luxpilot-note-toggle")
+        .h(px(26.0))
+        .px(px(7.0))
+        .ml(px(4.0))
+        .rounded(px(7.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hexa(pal.accent_rgb, 0.16)))
+        .tooltip(move |window, cx| {
+            Tooltip::new(t(
+                lang,
+                "Ghi chú cố định về khách (ngân sách, quận, lịch xem…) để AI không hỏi lại",
+                "Saved customer note (budget, area, viewing…) so AI won't re-ask",
+            ))
+            .build(window, cx)
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_toggle(window, cx);
+        })
+        .when(has_note, |el| {
+            el.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(pal.accent_fg))
+        })
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .whitespace_nowrap()
+                .child(t(lang, "Ghi chú", "Note")),
+        )
+        .into_any_element()
+}
+
+/// Renders the collapsible 1-row customer note editor above `ComposerView`.
+pub fn render_note_bar(
+    store: Entity<AppStore>,
+    tid: String,
+    note_input: Entity<InputState>,
+    lang: Lang,
+    pal: Palette,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let st_save = store.clone();
+    let tid_save = tid.clone();
+    let inp_save = note_input.clone();
+
+    let st_clear = store;
+    let tid_clear = tid;
+    let inp_clear = note_input.clone();
+
+    div()
+        .id("luxpilot-note-bar")
+        .mx(px(12.0))
+        .mb(px(6.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(8.0))
+        .bg(pal.surface2)
+        .border_1()
+        .border_color(pal.line)
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.text2)
+                .whitespace_nowrap()
+                .child(t(lang, "Ghi chú khách:", "Customer note:")),
+        )
+        .child(div().flex_1().min_w(px(0.0)).child(Input::new(&note_input)))
+        .child(
+            div()
+                .id("luxpilot-note-save")
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(pal.accent)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.accent_ink)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.accent2))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let note = inp_save.read(cx).value().to_string();
+                    save_customer_note_async(st_save.clone(), tid_save.clone(), note, cx);
+                })
+                .child(t(lang, "Lưu", "Save")),
+        )
+        .child(
+            div()
+                .id("luxpilot-note-clear")
+                .px(px(7.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.line)
+                .text_size(px(11.0))
+                .text_color(pal.text2)
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    inp_clear.update(cx, |inp, cx| inp.set_value("", window, cx));
+                    save_customer_note_async(st_clear.clone(), tid_clear.clone(), String::new(), cx);
+                })
+                .child(t(lang, "Xoá", "Clear")),
+        )
+        .child(
+            div()
+                .id("luxpilot-note-close")
+                .px(px(6.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .text_size(px(12.0))
+                .text_color(pal.text2)
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_close(window, cx);
+                })
+                .child("×"),
         )
         .into_any_element()
 }
@@ -2250,6 +2571,38 @@ async fn dispatch_authenticated_route(
                 }
             }
         }
+        ("GET", "/api/bridge/recalls") => {
+            if !api::is_logged_in() {
+                return (503, "Service Unavailable", json_bytes(&json!({ "ok": false, "error": "zalo session not logged in" })));
+            }
+            let params = parse_query_params(&req.query);
+            let since_ts = params.get("since_ts").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+            let snapshot: Vec<RecallEvent> = rt
+                .recalls
+                .lock()
+                .map(|ring| ring.iter().filter(|e| e.recalled_at_ms > since_ts).cloned().collect())
+                .unwrap_or_default();
+            let cfg = current_config();
+            let allowed = tokio::task::spawn_blocking(move || {
+                let label_state = api::cached_labels();
+                let mut cache: HashMap<String, bool> = HashMap::new();
+                snapshot
+                    .into_iter()
+                    .filter(|ev| {
+                        *cache.entry(ev.thread_id.clone()).or_insert_with(|| {
+                            let is_group = api::luxpilot_is_group(&ev.thread_id);
+                            let tname = api::thread_name_from_db(&ev.thread_id).unwrap_or_default();
+                            let thread_labels = label_names_for_thread(&label_state.labels, &ev.thread_id, &[]);
+                            resolve_route_with_labels(&cfg, &ev.thread_id, &tname, is_group, &thread_labels).mode
+                                != RouteMode::Ignore
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            (200, "OK", json_bytes(&json!({ "ok": true, "items": allowed })))
+        }
         ("GET", "/api/bridge/messages") => {
             if !api::is_logged_in() {
                 return (503, "Service Unavailable", json_bytes(&json!({ "ok": false, "error": "zalo session not logged in" })));
@@ -2752,5 +3105,72 @@ mod tests {
         assert!(cfg.auto_reply_labels.is_empty());
         assert!(cfg.enabled);
         assert_eq!(cfg.routes.len(), 2);
+    }
+
+    #[test]
+    fn set_customer_note_inserts_updates_and_removes_blank() {
+        let mut cfg = LuxPilotConfig::default();
+        set_customer_note(&mut cfg, "  t1  ", "  Ngân sách 6-7tr  ");
+        assert_eq!(cfg.customer_notes.get("t1").map(String::as_str), Some("Ngân sách 6-7tr"));
+        set_customer_note(&mut cfg, "t1", "Ngân sách 7-8tr, có mèo");
+        assert_eq!(cfg.customer_notes.get("t1").map(String::as_str), Some("Ngân sách 7-8tr, có mèo"));
+        set_customer_note(&mut cfg, "t1", "   ");
+        assert!(!cfg.customer_notes.contains_key("t1"));
+        set_customer_note(&mut cfg, "   ", "ignored");
+        assert!(cfg.customer_notes.is_empty());
+    }
+
+    #[test]
+    fn build_suggest_request_body_includes_optional_fields_only_when_present() {
+        let mut cfg = LuxPilotConfig::default();
+        let plain = build_suggest_request_body(
+            &cfg,
+            "t1",
+            "u1",
+            "Lan",
+            "Căn này còn không?",
+            vec!["Khách: Căn này còn không?".into()],
+            Some("   "),
+        );
+        let obj = plain.as_object().unwrap();
+        assert!(!obj.contains_key("custom_instructions"));
+        assert!(!obj.contains_key("customer_note"));
+        assert!(!obj.contains_key("steering_prompt"));
+
+        cfg.custom_instructions = "  Xưng em - anh/chị  ".into();
+        cfg.customer_notes.insert("t1".into(), "  Q.Bình Thạnh, nuôi mèo  ".into());
+        let rich = build_suggest_request_body(
+            &cfg,
+            "t1",
+            "u1",
+            "Lan",
+            "Ok em",
+            vec![],
+            Some("  hỏi lịch xem nhà tối nay  "),
+        );
+        assert_eq!(rich["custom_instructions"], "Xưng em - anh/chị");
+        assert_eq!(rich["customer_note"], "Q.Bình Thạnh, nuôi mèo");
+        assert_eq!(rich["steering_prompt"], "hỏi lịch xem nhà tối nay");
+    }
+
+    #[test]
+    fn record_recall_event_extracts_ids_and_deduplicates() {
+        let mut ring = VecDeque::new();
+        record_recall_event(
+            &mut ring,
+            &json!({"type": "recall", "thread_id": "t1", "ids": ["m1", 2, ""]}),
+            1000,
+        );
+        record_recall_event(
+            &mut ring,
+            &json!({"type": "recall", "thread_id": "t1", "ids": ["m1", "m3"]}),
+            2000,
+        );
+        assert_eq!(ring.len(), 3);
+        assert_eq!(ring[0].message_id, "m1");
+        assert_eq!(ring[0].recalled_at_ms, 1000);
+        assert_eq!(ring[1].message_id, "2");
+        assert_eq!(ring[2].message_id, "m3");
+        assert_eq!(ring[2].recalled_at_ms, 2000);
     }
 }

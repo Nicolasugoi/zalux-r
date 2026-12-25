@@ -25,9 +25,9 @@ use gpui::{
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::{
-    Enter, Escape, Indent, IndentInline, InlineToken, InlineTokenContext, InputContent, InputEvent,
-    MoveDown, MoveUp, Outdent, OutdentInline, RopeExt as _, TextDecoration, Textarea,
-    TextareaState,
+    Enter, Escape, Indent, IndentInline, InlineToken, InlineTokenContext, Input, InputContent,
+    InputEvent, InputState, MoveDown, MoveUp, Outdent, OutdentInline, RopeExt as _,
+    TextDecoration, Textarea, TextareaState,
 };
 use gpui_component::tooltip::Tooltip;
 
@@ -813,6 +813,10 @@ pub struct ComposerView {
     mention_sel_idx: usize,
     mention_last_query: String,
     mention_dismissed_at: Option<usize>,
+    luxpilot_steer_input: Entity<InputState>,
+    luxpilot_note_input: Entity<InputState>,
+    luxpilot_note_open: bool,
+    luxpilot_note_tid: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -843,8 +847,34 @@ impl ComposerView {
             sync_composer_emoji_tokens(&draft_input, &mut init_emoji_spans, cx);
         }
 
+        let luxpilot_steer_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(lang, "Chỉ dẫn AI…", "Steer AI…"))
+        });
+        let luxpilot_note_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(
+                lang,
+                "Ngân sách, quận, lịch xem, thú cưng…",
+                "Budget, area, viewing, pets…",
+            ))
+        });
+
         let mut subs = Vec::new();
         subs.push(cx.observe(&store, |_, _, cx| cx.notify()));
+        subs.push(cx.subscribe_in(
+            &luxpilot_steer_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let raw = input.read(cx).value().to_string();
+                    let trimmed = raw.trim().to_string();
+                    let steer_opt = (!trimmed.is_empty()).then_some(trimmed);
+                    if !raw.is_empty() {
+                        input.update(cx, |inp, cx| inp.set_value("", window, cx));
+                    }
+                    crate::luxpilot::request_manual_suggest(this.store.clone(), steer_opt, cx);
+                }
+            },
+        ));
 
         // Lắng nghe sự kiện gõ & nhấn Enter từ Textarea native.
         let store_in = store.clone();
@@ -1041,6 +1071,10 @@ impl ComposerView {
             mention_sel_idx: 0,
             mention_last_query: String::new(),
             mention_dismissed_at: None,
+            luxpilot_steer_input,
+            luxpilot_note_input,
+            luxpilot_note_open: false,
+            luxpilot_note_tid: None,
             _subs: subs,
         }
     }
@@ -3121,11 +3155,48 @@ impl ComposerView {
                     let s = self.store.read(cx);
                     s.luxpilot_busy_tid.is_some() && s.luxpilot_busy_tid == s.active
                 };
-                el.child(crate::luxpilot::render_ai_pill(
+                let has_note = crate::luxpilot::active_customer_note(&self.store, cx)
+                    .is_some_and(|(_, note)| !note.trim().is_empty());
+                let note_open = self.luxpilot_note_open;
+                let note_input_for_toggle = self.luxpilot_note_input.clone();
+                let store_for_toggle = self.store.clone();
+                let weak_self = cx.entity().downgrade();
+                el.child(
+                    div()
+                        .w(px(160.0))
+                        .h(px(26.0))
+                        .ml(px(4.0))
+                        .flex()
+                        .items_center()
+                        .child(Input::new(&self.luxpilot_steer_input)),
+                )
+                .child(crate::luxpilot::render_ai_pill(
                     self.store.clone(),
+                    self.luxpilot_steer_input.clone(),
                     busy,
                     lang,
                     pal,
+                ))
+                .child(crate::luxpilot::render_note_toggle(
+                    has_note,
+                    note_open,
+                    lang,
+                    pal,
+                    move |window, cx| {
+                        let active_note =
+                            crate::luxpilot::active_customer_note(&store_for_toggle, cx);
+                        let _ = weak_self.update(cx, |this, cx| {
+                            this.luxpilot_note_open = !this.luxpilot_note_open;
+                            if this.luxpilot_note_open {
+                                if let Some((tid, saved)) = active_note {
+                                    this.luxpilot_note_tid = Some(tid);
+                                    note_input_for_toggle
+                                        .update(cx, |inp, cx| inp.set_value(saved, window, cx));
+                                }
+                            }
+                            cx.notify();
+                        });
+                    },
                 ))
             })
             .child(div().flex_1())
@@ -3393,6 +3464,32 @@ impl Render for ComposerView {
                 lang,
                 pal,
             ));
+        }
+
+        if self.luxpilot_note_open {
+            if let Some((note_tid, saved_note)) =
+                crate::luxpilot::active_customer_note(&self.store, cx)
+            {
+                if self.luxpilot_note_tid.as_deref() != Some(note_tid.as_str()) {
+                    self.luxpilot_note_tid = Some(note_tid.clone());
+                    self.luxpilot_note_input
+                        .update(cx, |inp, cx| inp.set_value(saved_note, window, cx));
+                }
+                let weak_close = cx.entity().downgrade();
+                root = root.child(crate::luxpilot::render_note_bar(
+                    self.store.clone(),
+                    note_tid,
+                    self.luxpilot_note_input.clone(),
+                    lang,
+                    pal,
+                    move |_, cx| {
+                        let _ = weak_close.update(cx, |this, cx| {
+                            this.luxpilot_note_open = false;
+                            cx.notify();
+                        });
+                    },
+                ));
+            }
         }
 
         // Thanh trả lời tin nhắn (`reply_to`).
