@@ -1903,7 +1903,7 @@ pub fn render_note_toggle(
     let (bg, border, fg) = if open || has_note {
         (pal.accent_soft, pal.accent_border, pal.accent_fg)
     } else {
-        (pal.surface2, pal.line, pal.text2)
+        (pal.surface2, pal.border, pal.text2)
     };
     div()
         .id("luxpilot-note-toggle")
@@ -1971,7 +1971,7 @@ pub fn render_note_bar(
         .rounded(px(8.0))
         .bg(pal.surface2)
         .border_1()
-        .border_color(pal.line)
+        .border_color(pal.border)
         .flex()
         .items_center()
         .gap(px(6.0))
@@ -2011,7 +2011,7 @@ pub fn render_note_bar(
                 .rounded(px(6.0))
                 .bg(pal.surface)
                 .border_1()
-                .border_color(pal.line)
+                .border_color(pal.border)
                 .text_size(px(11.0))
                 .text_color(pal.text2)
                 .cursor_pointer()
