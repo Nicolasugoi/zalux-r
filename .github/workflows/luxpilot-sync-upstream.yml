@@ -224,6 +224,7 @@ jobs:
         shell: pwsh
         env:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+          CARGO_PROFILE_RELEASE_LTO: "false"
           SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
           PUBLIC_KEY: ${{ secrets.UPDATER_PUBLIC_KEY }}
         run: |
