@@ -1957,6 +1957,8 @@ pub fn render_note_bar(
     let st_save = store.clone();
     let tid_save = tid.clone();
     let inp_save = note_input.clone();
+    let on_close = std::rc::Rc::new(on_close);
+    let on_close_save = on_close.clone();
 
     let st_clear = store;
     let tid_clear = tid;
@@ -1996,10 +1998,11 @@ pub fn render_note_bar(
                 .text_color(pal.accent_ink)
                 .cursor_pointer()
                 .hover(move |s| s.bg(pal.accent2))
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     let note = inp_save.read(cx).value().to_string();
                     save_customer_note_async(st_save.clone(), tid_save.clone(), note, cx);
+                    on_close_save(window, cx);
                 })
                 .child(t(lang, "Lưu", "Save")),
         )

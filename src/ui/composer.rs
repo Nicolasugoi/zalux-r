@@ -2967,8 +2967,9 @@ impl ComposerView {
         // ĐÚNG 4 nút: Biểu cảm gộp (Emoji · Sticker · GIF), Gửi ảnh, Gửi tệp, Định dạng Aa + gợi ý phím tắt bên phải.
         div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(2.0))
+            .gap(px(3.0))
             .px(px(8.0))
             .pt(px(5.0))
             .pb(px(4.0))
@@ -3163,7 +3164,9 @@ impl ComposerView {
                 let weak_self = cx.entity().downgrade();
                 el.child(
                     div()
-                        .w(px(160.0))
+                        .flex_1()
+                        .min_w(px(120.0))
+                        .max_w(px(220.0))
                         .h(px(26.0))
                         .ml(px(4.0))
                         .flex()
