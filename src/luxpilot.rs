@@ -1945,7 +1945,67 @@ pub fn render_note_toggle(
         .into_any_element()
 }
 
-/// Renders the collapsible 1-row customer note editor above `ComposerView`.
+/// Renders a compact manual `Upload Muse` button (Windows only).
+pub fn render_upload_muse_button(lang: Lang, pal: Palette) -> Option<AnyElement> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (lang, pal);
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Some(
+            div()
+                .id("luxpilot-upload-muse")
+                .h(px(26.0))
+                .px(px(7.0))
+                .ml(px(4.0))
+                .rounded(px(7.0))
+                .bg(pal.surface2)
+                .border_1()
+                .border_color(pal.border)
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hexa(pal.accent_rgb, 0.16)))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(t(
+                        lang,
+                        "Xuất tin nhắn & upload lên Google Drive (Muse) ngay",
+                        "Export messages & upload to Google Drive (Muse) now",
+                    ))
+                    .build(window, cx)
+                })
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = std::thread::spawn(|| {
+                        let script = r"D:\zalux-r-windows-x64\sync_muse_drive.ps1";
+                        if std::path::Path::new(script).exists() {
+                            let _ = std::process::Command::new("powershell.exe")
+                                .args([
+                                    "-NoProfile",
+                                    "-ExecutionPolicy",
+                                    "Bypass",
+                                    "-File",
+                                    script,
+                                    "-Manual",
+                                ])
+                                .spawn();
+                        }
+                    });
+                })
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text2)
+                        .whitespace_nowrap()
+                        .child(t(lang, "Muse", "Muse")),
+                )
+                .into_any_element(),
+        )
+    }
+}
 pub fn render_note_bar(
     store: Entity<AppStore>,
     tid: String,

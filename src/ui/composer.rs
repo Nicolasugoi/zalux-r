@@ -3151,6 +3151,9 @@ impl ComposerView {
                     pal,
                 ))
             })
+            .when_some(crate::luxpilot::render_upload_muse_button(lang, pal), |el, btn| {
+                el.child(btn)
+            })
             .when(crate::luxpilot::is_customer_chat_active(&self.store, cx), |el| {
                 let busy = {
                     let s = self.store.read(cx);
