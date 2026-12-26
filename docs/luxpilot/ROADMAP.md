@@ -27,8 +27,11 @@ Status tags: `[x]` done · `[~]` in progress / partially ready · `[ ]` planned 
 ## Phase 3 · Muse AI Export & Read/Scan Workflow
 - [x] Define export contract in `zalo-message-reading-and-scanning.md` (daily `YYYY-MM-DD.jsonl`, Asia/Saigon, atomic `manifest.json`, persistent cursor, attachments)
 - [x] Build standalone `export_muse.py` polling `GET http://127.0.0.1:8766/api/bridge/messages` (exits immediately when Zalux closed; exported 109 test messages)
-- [~] Validate sample export with `validate_zalo_export.py` (36 files / 109 lines / 63 bursts checked; schema & manifest OK, 4 missing attachments in `2026-12-22.jsonl`)
-- [~] Draft safe one-shot Windows Task Scheduler + `rclone copy` script (`D:\zalux-r-windows-x64\sync_muse_drive.ps1` created as draft; not installed/scheduled yet)
+- [x] Validate sample export with `validate_zalo_export.py` (61 files / 26,457 lines / 21,964 attachments, `missing=0`, `OK: export is valid for Muse.`)
+- [x] Enable hourly Windows Task Scheduler `LuxPilot-Muse-Export` (`07:00–02:00`, `IgnoreNew`) + `sync_muse_drive.ps1` (`rclone copy` 16 transfers, strict order, health check) + `Upload-Muse-Now.cmd` / Desktop shortcut
+- [x] Add per-label retention (`muse_retention.json`: `Source` text `90d` / media `30d`; others `0`/`0` forever), `ai_permission`, `labels`, DM `thread_name` fallback, skip video downloads, retry images 3×
+- [x] Add in-app Windows `Muse` button in `zalux-r` (`172408f`)
+- [ ] Deploy `zalux-r.exe` from `172408f` release and wire Muse `curated_listings.json` import into `Real_estate`
 - [x] Verify edit/recall events (`src/api.rs` / `crates/zalo-app/src/live.rs`: no edit event; `chat.undo` emits `recall`) and add `GET /api/bridge/recalls` consumed by `export_muse.py` (`f2f8806`, `05c19d6`)
 
 ## Phase 4 · Optional Enhancements & Companion Backend Follow-ups

@@ -2,6 +2,17 @@
 
 Reverse-chronological log of LuxPilot customizations on branch `luxpilot`.
 
+## 2026-12-26
+### Added
+- In-app Windows-only `Muse` button (`src/luxpilot.rs`, `src/ui/composer.rs`, `172408f`) spawning `D:\zalux-r-windows-x64\sync_muse_drive.ps1 -Manual` off the GPUI UI thread.
+- `D:\zalux-r-windows-x64\muse_retention.json` per-label retention config (finalized: `Source`/`Nguồn phòng` text `90d` / media `30d`; `default` & all others `0`/`0` keep forever).
+- `D:\zalux-r-windows-x64\Upload-Muse-Now.cmd` launcher + Desktop shortcut `Upload Muse Now.lnk`.
+- Windows Task Scheduler `LuxPilot-Muse-Export`: hourly `07:00–02:00` (`PT1H` / `PT19H`), hidden window, `MultipleInstances: IgnoreNew`.
+### Fixed & Improved (`D:\zalux-r-windows-x64\`)
+- `export_muse.py`: added `load_existing_ids()` (prevents duplicate `message_id` after interruption), per-thread cursor save, `last_scan_started_ms` (60s overlap), `jsonl_dumps()` escaping Unicode line breaks (`\u2028`/`\u2029`/`\x85`/`\x0b`/`\x0c`), `socket.setdefaulttimeout(2.0)`, `ai_permission` (`read`/`reply`), DM `thread_name` fallback, `labels` array per line, skip video downloads (URL only), and retry images 3× (`5.0s` timeout).
+- `sync_muse_drive.ps1`: checks `http://127.0.0.1:8766/api/bridge/health` before running, supports `-Manual`, auto-locates WinGet `rclone.exe`, and adds `--transfers 16 --checkers 16 --fast-list`.
+- Backfilled `ai_permission`, `thread_name`, and `labels` across `61` day files (`26,457` lines, `21,964` attachments, `missing=0`), validated `OK: export is valid for Muse.`, and uploaded to `gdrive:zalo-export` (including `2026-12-21..26.jsonl` + updated `manifest.json`).
+
 ## 2026-12-25
 ### Added
 - 1-line one-shot AI steering input (`Steer AI…`, clears on `Enter`/`AI Suggest`), per-customer note toggle/bar (`customer_notes` in `luxpilot.json`), optional `custom_instructions` forwarding, and bearer-auth `GET /api/bridge/recalls` ring endpoint (`src/luxpilot.rs`, `src/ui/composer.rs`, `f2f8806`, `05c19d6` fixing `pal.line` → `pal.border`). Windows-only CI run `51797435439`: **success**.

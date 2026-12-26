@@ -1,9 +1,9 @@
 # LuxPilot — Session Handoff
 
-- **Last updated:** `2026-12-25`
+- **Last updated:** `2026-12-26`
 - **Source platform:** Antigravity
-- **Baseline / Branch:** `Nicolasugoi/zalux-r` branch `luxpilot` (code commits `f2f8806` + `05c19d6`, Windows-only CI run `51797435439`: **success**)
-- **Status:** Added 1-line one-shot AI steering input, per-customer notes (`customer_notes`), `custom_instructions`, and `GET /api/bridge/recalls` in `zalux-r` (`05c19d6`, CI `51797435439` **success**); matching `InquiryRequest` + `AppSettings.reply_custom_instructions` Settings UI in separate companion repo `Real_estate` (`core-types`, `core-ai`, `ui/dist` all verified); Phase 3 `export_muse.py` updated (`/api/bridge/threads` + `chat.undo` + recall polling), `validate_zalo_export.py` added, and draft `sync_muse_drive.ps1` created (not installed/scheduled).
+- **Baseline / Branch:** `Nicolasugoi/zalux-r` branch `luxpilot` (HEAD `172408f`, CI #16 dispatched; prior `da7b839` passed Windows-only CI `51821427784`)
+- **Status:** Phase 3 Muse export & Google Drive automation is **live end-to-end** (`gdrive:zalo-export`, `61` day files, `26,457` lines, `21,964` attachments, `missing=0`, `OK: export is valid for Muse.`). Per-label retention policy saved in `D:\zalux-r-windows-x64\muse_retention.json` (`Source`/`Nguồn phòng`: text `90d`, media `30d`; all others: `0`/`0` keep forever). Hourly Task Scheduler `LuxPilot-Muse-Export` active (`07:00–02:00`, `IgnoreNew`). In-app Windows `Muse` button committed and pushed (`172408f`).
 
 ## Completed
 - Implemented `src/luxpilot.rs` and minimal hooks across `Cargo.toml`, `crates/zalo-app/src/vault.rs`, `src/api.rs`, `src/app/store.rs`, `src/app/events.rs`, `src/app/chat_actions.rs`, `src/ui/composer.rs`, `src/system/updater.rs`, `src/main.rs`, and `.github/workflows/ci.yml`.
@@ -38,6 +38,7 @@
 - **Transport:** `rclone` is not installed on `PATH`; `D:\zalux-r-windows-x64\sync_muse_drive.ps1` is a draft only (not scheduled).
 
 ## Next Steps (Executable)
-1. Download the Windows-only `zalux-r.exe` artifact from the dispatched `release.yml` run on `luxpilot`, replace `D:\zalux-r-windows-x64\zalux-r.exe` (keep `zalux-r.orig.exe`, `bin/ffmpeg.exe`, `bin/ffprobe.exe`), and rebuild/restart `Real_estate` (`127.0.0.1:8765`).
-2. Smoke-test on an `AI: Reply` thread: 1-line `Steer AI` input (clears on `Enter`/`AI Suggest`), `Note` pill save/clear/switch-thread persistence, and `Real_estate` Settings `Default AI Reply Instructions`.
-3. Investigate/re-export or clean up the 4 missing attachments in `2026-12-22.jsonl`, then install `rclone` (`drive.file` scope) and enable `sync_muse_drive.ps1` in Task Scheduler when ready.
+1. Once `CI #16` (`172408f`) is green, run `Cross-Platform Release` (`workflow_dispatch`, branch `luxpilot`, `build_windows=true`, `build_linux_deb_appimage=false`), download `zalux-windows-x64`, and replace `D:\zalux-r-windows-x64\zalux-r.exe` (keep `zalux-r.orig.exe`, `bin/ffmpeg.exe`, `bin/ffprobe.exe`) to enable the in-app `Muse` button + `da7b839` UI fixes.
+2. Have Muse output a curated JSON file (e.g. `gdrive:zalo-export/curated_listings.json`) filtered by `labels: ["Source"]` / `ai_permission: "read"`.
+3. Implement the Drive import flow in companion repo `C:\Users\admin\OneDrive\Work\Real_estate` (deduplicate by `source_message_id`, map `images` to local `attachments/`, keep `video_urls` as links, add 1-click "Import from Muse" UI action).
+4. Optional: reset `threads` / `last_scan_started_ms` in `.cursor.json` once if you want to re-pull older text within the new `90d` (`Source`) / forever (others) retention policy.
